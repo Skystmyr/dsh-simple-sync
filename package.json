@@ -1,0 +1,61 @@
+{
+  "name": "dsh-simple-sync",
+  "version": "1.0.1",
+  "type": "module",
+  "description": "Simple, reliable incremental sync and backup for DeepSeek Harness across devices via Jianguoyun WebDAV and GitHub Git.",
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "sync",
+    "backup",
+    "webdav",
+    "jianguoyun",
+    "github"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Skystmyr/dsh-simple-sync.git"
+  },
+  "homepage": "https://github.com/Skystmyr/dsh-simple-sync#readme",
+  "bugs": {
+    "url": "https://github.com/Skystmyr/dsh-simple-sync/issues"
+  },
+  "main": "./index.js",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "docs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

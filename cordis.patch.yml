@@ -1,0 +1,4 @@
+- insert:
+    - id: simple-sync
+      name: dsh-simple-sync
+      config: {}

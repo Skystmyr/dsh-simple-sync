@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "极简同步备份",
+    "description": "面向多设备串行使用的轻量增量同步与备份插件：支持坚果云 WebDAV 与 GitHub Git，全量同步历史会话、插件、工作区、技能、配置与插件数据。",
+    "detail": "docs/DETAIL.md"
+  }
+}

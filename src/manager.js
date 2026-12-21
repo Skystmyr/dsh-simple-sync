@@ -1,0 +1,562 @@
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import {
+  atomicWriteJson,
+  readJsonSafe,
+  ensureDir,
+  listTrash,
+  restoreFromTrash,
+  clearTrash,
+  pruneTrash,
+} from './utils.js'
+import { detectEnvironment } from './paths.js'
+import { detectSystemProxy } from './proxy.js'
+import { createWebDavAdapter } from './adapters/webdav.js'
+import { createGitAdapter } from './adapters/git.js'
+import { runSyncEngine } from './engine.js'
+import {
+  collectLocalItems,
+  applyRemoteWrite,
+  applyRemoteDelete,
+  inspectLocalModules,
+  discoverPluginData,
+} from './modules/collector.js'
+
+const CRED_KEY_WEBDAV = 'simple-sync/webdav'
+const CRED_KEY_GIT = 'simple-sync/git'
+
+export function createDefaultConfig() {
+  return {
+    schemaVersion: 1,
+    activeBackend: 'webdav',
+    deviceName: os.hostname() || 'my-device',
+    deviceId: '',
+    webdav: {
+      preset: 'jianguoyun',
+      url: 'https://dav.jianguoyun.com/dav/',
+      remotePath: 'dsh-simple-sync',
+      username: '',
+      concurrency: 2,
+      proxy: { mode: 'direct', url: '' },
+    },
+    git: {
+      repoUrl: '',
+      branch: 'main',
+      remoteSubdir: '',
+      authType: 'token',
+      username: '',
+      maxFileSizeMB: 50,
+      proxy: { mode: 'auto', url: '' },
+    },
+    modules: {
+      plugins: true,
+      sessions: true,
+      workspaces: true,
+      skills: true,
+      config: true,
+      configGroups: {
+        settings: true,
+        models: true,
+        mcp: true,
+        prompts: true,
+      },
+      pluginData: true,
+      attachments: false,
+      secrets: false,
+    },
+    excludeBackgroundSessions: false,
+    attachmentMaxSizeMB: 25,
+    pluginDataSelections: {
+      mnemon: true,
+      prompts: true,
+      dreamSkin: true,
+      costMeter: true,
+      dshContext: true,
+      cuwinRules: true,
+      pluginDataDir: true,
+      discoveredStorages: true,
+    },
+    customPaths: [],
+    pathMappings: {},
+    autoSync: {
+      onStartup: false,
+      startupDelaySec: 20,
+      intervalMinutes: 0,
+    },
+  }
+}
+
+function deepMergeConfig(base, patch) {
+  if (!patch || typeof patch !== 'object') return base
+  const out = { ...base }
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue
+    if (
+      v !== null &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      base[k] !== null &&
+      typeof base[k] === 'object' &&
+      !Array.isArray(base[k]) &&
+      k !== 'pathMappings'
+    ) {
+      out[k] = deepMergeConfig(base[k], v)
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecrets = null } = {}) {
+  const env = detectEnvironment(envOverrides)
+  const configPath = path.join(env.dataRoot, 'config.json')
+  const historyPath = path.join(env.dataRoot, 'history.json')
+  const memSecrets = fallbackSecrets || new Map()
+
+  let running = false
+  let activeAbortController = null
+  let stopRequested = false
+  let progress = {
+    running: false,
+    backend: null,
+    mode: null,
+    phase: 'idle',
+    current: 0,
+    total: 0,
+    message: '',
+    startedAt: null,
+  }
+  let lastResult = null
+
+  function baselinePathFor(backend) {
+    const safe = backend === 'git' ? 'git' : 'webdav'
+    return path.join(env.dataRoot, `baseline-${safe}.json`)
+  }
+
+  async function loadConfig() {
+    const defaults = createDefaultConfig()
+    const saved = await readJsonSafe(configPath, null)
+    const merged = deepMergeConfig(defaults, saved || {})
+    if (!merged.deviceId) {
+      merged.deviceId = `${(merged.deviceName || 'dev').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'dev'}-${crypto.randomBytes(4).toString('hex')}`
+      await ensureDir(env.dataRoot)
+      await atomicWriteJson(configPath, merged).catch(() => {})
+    }
+    return merged
+  }
+
+  async function saveConfig(patch) {
+    const current = await loadConfig()
+    const next = deepMergeConfig(current, patch)
+    // Strip any accidentally passed secret fields from config
+    if (next.webdav && 'password' in next.webdav) delete next.webdav.password
+    if (next.git && 'token' in next.git) delete next.git.token
+    await ensureDir(env.dataRoot)
+    await atomicWriteJson(configPath, next)
+    return next
+  }
+
+  function getCredentialsService() {
+    return ctx?.get ? ctx.get('credentials') : ctx?.credentials
+  }
+
+  async function readSecret(key) {
+    const svc = getCredentialsService()
+    if (svc && typeof svc.readRecord === 'function') {
+      try {
+        const rec = await svc.readRecord(key)
+        if (!rec) return ''
+        if (rec.kind === 'api-key' && typeof rec.key === 'string') return rec.key
+        if (rec.kind === 'grant' && rec.payload && typeof rec.payload.secret === 'string') return rec.payload.secret
+      } catch {
+        // Fallback below
+      }
+    }
+    return memSecrets.get(key) || ''
+  }
+
+  async function writeSecret(key, value) {
+    const svc = getCredentialsService()
+    const trimmed = typeof value === 'string' ? value.trim() : ''
+    if (svc && typeof svc.modifyRecord === 'function') {
+      if (!trimmed) {
+        await svc.deleteRecord(key)
+      } else {
+        await svc.modifyRecord(key, async () => ({
+          kind: 'api-key',
+          key: trimmed,
+        }))
+      }
+      return
+    }
+    if (!trimmed) memSecrets.delete(key)
+    else memSecrets.set(key, trimmed)
+  }
+
+  async function describeSecret(key) {
+    const svc = getCredentialsService()
+    if (svc && typeof svc.describeRecord === 'function') {
+      try {
+        const info = await svc.describeRecord(key)
+        return Boolean(info?.configured)
+      } catch {
+        return false
+      }
+    }
+    return Boolean(memSecrets.get(key))
+  }
+
+  async function getCredentialsStatus() {
+    const [webdavConfigured, gitConfigured] = await Promise.all([
+      describeSecret(CRED_KEY_WEBDAV),
+      describeSecret(CRED_KEY_GIT),
+    ])
+    return { webdavConfigured, gitConfigured }
+  }
+
+  async function saveCredentials({ webdavPassword, gitToken } = {}) {
+    if (webdavPassword !== undefined) {
+      await writeSecret(CRED_KEY_WEBDAV, webdavPassword)
+    }
+    if (gitToken !== undefined) {
+      await writeSecret(CRED_KEY_GIT, gitToken)
+    }
+    return getCredentialsStatus()
+  }
+
+  async function loadHistory() {
+    const data = await readJsonSafe(historyPath, { items: [] })
+    return Array.isArray(data?.items) ? data.items : []
+  }
+
+  async function appendHistory(result) {
+    const items = await loadHistory()
+    const rawWarnings = Array.isArray(result.warnings) ? result.warnings : []
+    const record = {
+      id: `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      ok: Boolean(result.ok),
+      aborted: Boolean(result.aborted),
+      rateLimited: Boolean(result.rateLimited),
+      backend: result.backend,
+      mode: result.mode,
+      dryRun: Boolean(result.dryRun),
+      startedAt: result.startedAt,
+      finishedAt: result.finishedAt,
+      durationMs: result.durationMs,
+      stats: result.stats,
+      warnings: rawWarnings.slice(0, 100),
+      totalWarningsCount: rawWarnings.length,
+      error: result.error || null,
+      summaryText: result.summaryText || '',
+      circuitBreakerTriggered: result.circuitBreakerTriggered || null,
+    }
+    items.unshift(record)
+    await ensureDir(env.dataRoot)
+    await atomicWriteJson(historyPath, { items: items.slice(0, 30) })
+    lastResult = record
+    return record
+  }
+
+  async function buildAdapter(backend, configOverride = null) {
+    const baseCfg = await loadConfig()
+    const cfg = configOverride ? deepMergeConfig(baseCfg, configOverride) : baseCfg
+    if (backend === 'git') {
+      const token = await readSecret(CRED_KEY_GIT)
+      const adapter = createGitAdapter(cfg.git, { token }, {
+        mirrorDir: env.gitMirrorDir,
+        deviceName: cfg.deviceName,
+      })
+      return { adapter, cfg }
+    }
+    const password = await readSecret(CRED_KEY_WEBDAV)
+    const adapter = createWebDavAdapter(cfg.webdav, { password })
+    return { adapter, cfg }
+  }
+
+  async function testConnection({ backend, configOverride } = {}) {
+    const cfg = await loadConfig()
+    const targetBackend = backend || cfg.activeBackend || 'webdav'
+    try {
+      const { adapter } = await buildAdapter(targetBackend, configOverride)
+      const res = await adapter.testConnection()
+      return { ...res, backend: targetBackend }
+    } catch (err) {
+      return {
+        ok: false,
+        backend: targetBackend,
+        latencyMs: 0,
+        proxyUsed: null,
+        message: err?.message || String(err),
+      }
+    }
+  }
+
+  async function runSync(options = {}) {
+    if (running) {
+      return {
+        ok: false,
+        busy: true,
+        error: '同步正在进行中，请等待当前任务完成。',
+        summaryText: '同步正在进行中',
+      }
+    }
+
+    const startedAt = Date.now()
+    const cfg = await loadConfig()
+    const backend = options.backend || cfg.activeBackend || 'webdav'
+    const mode = options.mode || 'incremental'
+    const dryRun = Boolean(options.dryRun)
+    const bypassCircuitBreaker = Boolean(options.bypassCircuitBreaker)
+    const secretsPassphrase = typeof options.secretsPassphrase === 'string' ? options.secretsPassphrase : ''
+
+    running = true
+    stopRequested = false
+    activeAbortController = new AbortController()
+    const signal = activeAbortController.signal
+    progress = {
+      running: true,
+      backend,
+      mode,
+      phase: 'preparing',
+      current: 0,
+      total: 0,
+      message: '正在准备同步环境…',
+      startedAt,
+    }
+
+    try {
+      const { adapter } = await buildAdapter(backend)
+      if (typeof adapter.setSignal === 'function') {
+        adapter.setSignal(signal)
+      }
+      const bPath = baselinePathFor(backend)
+      const baseline = (await readJsonSafe(bPath, null)) || {
+        schemaVersion: 1,
+        deviceId: cfg.deviceId,
+        entries: {},
+      }
+
+      progress = { ...progress, phase: 'scanning', message: '正在扫描本地数据模块…' }
+      const { items: localItems, warnings: collectWarnings } = await collectLocalItems(env, ctx, cfg, {
+        secretsPassphrase,
+      })
+
+      if (signal.aborted) {
+        const finishedAt = Date.now()
+        const abortedResult = {
+          ok: false,
+          aborted: true,
+          rateLimited: false,
+          backend,
+          mode,
+          dryRun,
+          startedAt,
+          finishedAt,
+          durationMs: finishedAt - startedAt,
+          stats: { uploaded: 0, downloaded: 0, deletedRemote: 0, deletedLocal: 0, conflictsResolved: 0, skipped: 0, failed: 0 },
+          actions: [],
+          warnings: [],
+          error: '同步已手动停止',
+          summaryText: '已停止同步（未改动任何文件）',
+        }
+        if (!dryRun) {
+          await appendHistory(abortedResult)
+        }
+        return abortedResult
+      }
+
+      const applyWarnings = []
+      const engineResult = await runSyncEngine({
+        adapter,
+        localItems,
+        baseline,
+        signal,
+        trashRoot: env.trashDir,
+        options: {
+          mode,
+          dryRun,
+          deviceName: cfg.deviceName,
+          deviceId: cfg.deviceId,
+          bypassCircuitBreaker,
+          concurrency: adapter.recommendedConcurrency || 2,
+        },
+        onProgress: (p) => {
+          progress = {
+            ...progress,
+            phase: p.phase || progress.phase,
+            current: p.current ?? progress.current,
+            total: p.total ?? progress.total,
+            message: p.message || progress.message,
+          }
+        },
+        onCheckpoint: async (nextBaseline) => {
+          if (!dryRun) {
+            await ensureDir(env.dataRoot)
+            await atomicWriteJson(bPath, nextBaseline)
+          }
+        },
+        applyLocalWrite: async (relPath, buffer, meta) => {
+          const res = await applyRemoteWrite(env, ctx, cfg, relPath, buffer, {
+            trashRoot: env.trashDir,
+            mtimeMs: meta?.mtimeMs,
+            secretsPassphrase,
+          })
+          if (res?.warnings?.length) applyWarnings.push(...res.warnings)
+          if (res?.updatedPathMappings) {
+            await saveConfig({ pathMappings: res.updatedPathMappings })
+          }
+          return res
+        },
+        applyLocalDelete: async (relPath) => {
+          const res = await applyRemoteDelete(env, ctx, cfg, relPath, {
+            trashRoot: env.trashDir,
+          })
+          if (res?.warnings?.length) applyWarnings.push(...res.warnings)
+          return res
+        },
+      })
+
+      if (!dryRun && engineResult.baseline) {
+        await ensureDir(env.dataRoot)
+        await atomicWriteJson(bPath, engineResult.baseline)
+      }
+
+      if (!dryRun) {
+        await pruneTrash(env.trashDir, 7, 200).catch(() => {})
+      }
+
+      const allWarnings = [...collectWarnings, ...applyWarnings, ...(engineResult.warnings || [])]
+      const finalResult = {
+        ...engineResult,
+        backend,
+        warnings: allWarnings,
+      }
+
+      if (!dryRun) {
+        await appendHistory(finalResult)
+      }
+      return finalResult
+    } catch (err) {
+      const finishedAt = Date.now()
+      const errResult = {
+        ok: false,
+        backend,
+        mode,
+        dryRun,
+        startedAt,
+        finishedAt,
+        durationMs: finishedAt - startedAt,
+        stats: { uploaded: 0, downloaded: 0, deletedRemote: 0, deletedLocal: 0, conflictsResolved: 0, skipped: 0, failed: 1 },
+        actions: [],
+        warnings: [err?.message || String(err)],
+        error: err?.message || String(err),
+        summaryText: `同步失败：${err?.message || String(err)}`,
+      }
+      if (!dryRun) {
+        await appendHistory(errResult)
+      }
+      return errResult
+    } finally {
+      running = false
+      stopRequested = false
+      activeAbortController = null
+      progress = {
+        running: false,
+        backend: null,
+        mode: null,
+        phase: 'idle',
+        current: 0,
+        total: 0,
+        message: '',
+        startedAt: null,
+      }
+    }
+  }
+
+  function stopSync() {
+    if (!running || !activeAbortController) {
+      return {
+        ok: false,
+        notRunning: true,
+        message: '当前没有正在进行的同步任务。',
+      }
+    }
+    if (stopRequested) {
+      return {
+        ok: true,
+        stopping: true,
+        message: '正在停止同步并保存已完成进度…',
+      }
+    }
+    stopRequested = true
+    progress = {
+      ...progress,
+      phase: 'stopping',
+      message: '正在停止同步并保存已完成进度…',
+    }
+    try {
+      activeAbortController.abort(new Error('USER_STOPPED'))
+    } catch {
+      // ignore
+    }
+    return {
+      ok: true,
+      stopping: true,
+      message: '已发送停止指令，正在保存已完成进度…',
+    }
+  }
+
+  async function getState() {
+    const [config, credentialsStatus, history, modulesInfo, discoveredPluginData, systemProxy] = await Promise.all([
+      loadConfig(),
+      getCredentialsStatus(),
+      loadHistory(),
+      inspectLocalModules(env, ctx, await loadConfig()),
+      discoverPluginData(env),
+      detectSystemProxy(),
+    ])
+    return {
+      config,
+      env,
+      credentialsStatus,
+      progress,
+      lastResult: lastResult || history[0] || null,
+      history,
+      modulesInfo,
+      discoveredPluginData,
+      systemProxy,
+    }
+  }
+
+  async function getTrash() {
+    const entries = await listTrash(env.trashDir)
+    return { entries }
+  }
+
+  async function restoreTrash(id, targetPath = '') {
+    return restoreFromTrash(env.trashDir, id, targetPath)
+  }
+
+  async function clearAllTrash() {
+    const cleared = await clearTrash(env.trashDir)
+    return { cleared }
+  }
+
+  return {
+    env,
+    loadConfig,
+    saveConfig,
+    saveCredentials,
+    getCredentialsStatus,
+    testConnection,
+    runSync,
+    stopSync,
+    getState,
+    getTrash,
+    restoreTrash,
+    clearAllTrash,
+    isRunning: () => running,
+  }
+}

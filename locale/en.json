@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Simple sync",
+    "description": "Lightweight incremental sync and backup for plugins, full session history, workspaces, skills, settings, and plugin data via Jianguoyun WebDAV and GitHub Git.",
+    "detail": "docs/DETAIL.md"
+  }
+}

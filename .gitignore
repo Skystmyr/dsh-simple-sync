@@ -1,0 +1,12 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.env.*
+config.json
+history.json
+baseline-*.json
+trash/
+git-repo/
