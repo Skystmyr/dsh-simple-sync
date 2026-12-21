@@ -23,6 +23,7 @@ import {
   toPortablePath,
 } from '../paths.js'
 import { decryptPayload, encryptPayload } from './crypto.js'
+import { checkProfilePnpmHealth } from '../diagnostics.js'
 
 const SELF_PLUGIN_NAMES = new Set(['dsh-simple-sync', 'simple-sync'])
 
@@ -564,6 +565,17 @@ async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
       }
     }
 
+    // Pre-check local pnpm store health before invoking pluginManager
+    const pnpmHealth = checkProfilePnpmHealth(env.profileDir)
+    if (!pnpmHealth.ok) {
+      for (const issue of pnpmHealth.issues) {
+        warnings.push(`pnpm 环境预检: ${issue.message}（${issue.hint}）`)
+      }
+    }
+
+    const isStoreError = (text) => /ERR_PNPM_UNEXPECTED_STORE|Unexpected store location/i.test(String(text || ''))
+    let abortStoreMismatch = false
+
     // 1) Install missing bundles sequentially
     if (typeof pm.installBundle === 'function') {
       for (const bundleName of remoteBundles) {
@@ -572,27 +584,43 @@ async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
         if (existing && (existing.installed || existing.availability === 'installation')) continue
         const dep = remoteDeps[bundleName]
         try {
+          let res
           if (dep?.isLocalLink) {
             const expanded = fromPortablePath(dep.portablePath || '', env, cfg?.pathMappings)
             if (!expanded || !fsSync.existsSync(expanded)) {
               warnings.push(`本地 link 插件 "${bundleName}" 的目录在本机不存在 (${expanded || dep.portablePath})，已跳过安装`)
               continue
             }
-            await pm.installBundle(expanded)
+            res = await pm.installBundle(expanded)
           } else {
             const rawSpec = String(dep?.spec || '')
             const isDirectSpec = /^(github:|git\+|https?:|file:|link:)/i.test(rawSpec)
             const spec = isDirectSpec ? rawSpec : rawSpec ? `${bundleName}@${rawSpec}` : bundleName
-            await pm.installBundle(spec)
+            res = await pm.installBundle(spec)
+          }
+          if (res && (res.ok === false || res.status === 'failed' || res.error)) {
+            const reason = res.error || res.message || res.status || 'unknown error'
+            if (isStoreError(reason)) {
+              warnings.push(`安装插件包 "${bundleName}" 失败 (ERR_PNPM_UNEXPECTED_STORE): ${reason}。已中止后续批量插件安装。`)
+              abortStoreMismatch = true
+              break
+            }
+            warnings.push(`安装插件包 "${bundleName}" 失败: ${reason}`)
           }
         } catch (err) {
-          warnings.push(`安装插件包 "${bundleName}" 失败: ${err?.message || String(err)}`)
+          const reason = err?.message || String(err)
+          if (isStoreError(reason)) {
+            warnings.push(`安装插件包 "${bundleName}" 失败 (ERR_PNPM_UNEXPECTED_STORE): ${reason}。已中止后续批量插件安装。`)
+            abortStoreMismatch = true
+            break
+          }
+          warnings.push(`安装插件包 "${bundleName}" 失败: ${reason}`)
         }
       }
     }
 
     // 2) Remove profile-installed removable bundles removed remotely (never remove @deepseek-ai/* or self)
-    if (typeof pm.removeBundle === 'function' && remoteBundles.length > 0) {
+    if (!abortStoreMismatch && typeof pm.removeBundle === 'function' && remoteBundles.length > 0) {
       const remoteSet = new Set(remoteBundles)
       for (const [installedName, info] of currentBundlesMap.entries()) {
         if (
@@ -605,9 +633,16 @@ async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
           continue
         }
         try {
-          await pm.removeBundle(installedName)
+          const res = await pm.removeBundle(installedName)
+          if (res && (res.ok === false || res.status === 'failed' || res.error)) {
+            const reason = res.error || res.message || res.status || 'unknown error'
+            warnings.push(`卸载插件包 "${installedName}" 失败: ${reason}`)
+            if (isStoreError(reason)) break
+          }
         } catch (err) {
-          warnings.push(`卸载插件包 "${installedName}" 失败: ${err?.message || String(err)}`)
+          const reason = err?.message || String(err)
+          warnings.push(`卸载插件包 "${installedName}" 失败: ${reason}`)
+          if (isStoreError(reason)) break
         }
       }
     }

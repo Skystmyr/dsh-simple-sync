@@ -1,3 +1,6 @@
+import fsSync from 'node:fs'
+import path from 'node:path'
+
 const REDACT_PATTERNS = [
   { re: /(ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g, rep: '[REDACTED_TOKEN]' },
   { re: /(Bearer\s+)[A-Za-z0-9._\-]{12,}/gi, rep: '$1[REDACTED_TOKEN]' },
@@ -56,7 +59,83 @@ const KNOWN_RULES = [
     module: 'engine',
     hint: '检测到批量删除触发了防误删熔断。请先确认是否真的删除了大量文件，再决定是否解除熔断执行。',
   },
+  {
+    code: 'pnpm-unexpected-store',
+    test: (msg) => /ERR_PNPM_UNEXPECTED_STORE|Unexpected store location|pnpm store/i.test(msg),
+    severity: 'error',
+    module: 'plugins',
+    hint: 'profile 的 node_modules/.modules.yaml 记录的 pnpm store 与当前环境不一致。若旧 store 路径在本机存在，可在 pnpm-workspace.yaml 写入 storeDir: \'<旧路径>\'；若旧路径在本机不存在（如跨机拷贝了 .dsh），请备份并移除 node_modules 后用本机 pnpm store 重建。',
+  },
 ]
+
+function extractYamlStringField(text, key) {
+  if (!text) return ''
+  // Match JSON-style ("storeDir": "...") or YAML-style (storeDir: '...' / "...")
+  const re = new RegExp(`["']?${key}["']?\\s*:\\s*(?:'([^']*)'|"([^"]*)"|([^\\r\\n]+))`)
+  const m = text.match(re)
+  if (!m) return ''
+  let val = (m[1] ?? m[2] ?? m[3] ?? '').trim()
+  if (m[2] !== undefined) val = val.replace(/\\\\/g, '\\')
+  return val
+}
+
+export function checkProfilePnpmHealth(profileDir) {
+  const issues = []
+  if (!profileDir) return { ok: true, issues }
+
+  const modulesYamlPath = path.join(profileDir, 'node_modules', '.modules.yaml')
+  const workspaceYamlPath = path.join(profileDir, 'pnpm-workspace.yaml')
+
+  let recordedStoreDir = ''
+  let workspaceStoreDir = ''
+
+  if (fsSync.existsSync(modulesYamlPath)) {
+    try {
+      const raw = fsSync.readFileSync(modulesYamlPath, 'utf8')
+      try {
+        const parsed = JSON.parse(raw)
+        if (typeof parsed?.storeDir === 'string') recordedStoreDir = parsed.storeDir
+      } catch {
+        recordedStoreDir = extractYamlStringField(raw, 'storeDir')
+      }
+    } catch {
+      // Ignore unreadable file
+    }
+  }
+
+  if (fsSync.existsSync(workspaceYamlPath)) {
+    try {
+      const raw = fsSync.readFileSync(workspaceYamlPath, 'utf8')
+      workspaceStoreDir = extractYamlStringField(raw, 'storeDir')
+    } catch {
+      // Ignore unreadable file
+    }
+  }
+
+  if (recordedStoreDir && !fsSync.existsSync(recordedStoreDir)) {
+    issues.push({
+      code: 'pnpm-unexpected-store',
+      severity: 'error',
+      module: 'plugins',
+      message: `node_modules/.modules.yaml 记录的 pnpm store 不存在: ${recordedStoreDir}`,
+      hint: '这通常是因为跨设备直接拷贝了 .dsh 目录。请不要把不存在的路径写入 pnpm-workspace.yaml；应先备份并移除 node_modules，再用本机默认 pnpm store 重建。',
+    })
+  } else if (recordedStoreDir && workspaceStoreDir) {
+    const normA = path.resolve(recordedStoreDir).toLowerCase()
+    const normB = path.resolve(workspaceStoreDir).toLowerCase()
+    if (normA !== normB) {
+      issues.push({
+        code: 'pnpm-unexpected-store',
+        severity: 'warning',
+        module: 'plugins',
+        message: `pnpm-workspace.yaml 的 storeDir (${workspaceStoreDir}) 与 node_modules/.modules.yaml (${recordedStoreDir}) 不一致`,
+        hint: '请确认要保留哪个 store；若保留现有 node_modules，可将 pnpm-workspace.yaml 的 storeDir 改为 .modules.yaml 中存在的旧路径。',
+      })
+    }
+  }
+
+  return { ok: issues.length === 0, issues }
+}
 
 function parseWarningParts(raw) {
   const text = redactSensitiveText(typeof raw === 'string' ? raw : JSON.stringify(raw))

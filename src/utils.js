@@ -104,6 +104,9 @@ const DEFAULT_EXCLUDED_FILES = new Set([
   '.anonymous-user-id',
   'relay.json',
   '.env',
+  'pnpm-workspace.yaml',
+  'pnpm-lock.yaml',
+  '.modules.yaml',
 ])
 
 export function isExcludedPath(relPath, extraExcludes = []) {
