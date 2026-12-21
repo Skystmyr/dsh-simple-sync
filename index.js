@@ -140,6 +140,18 @@ export function apply(ctx) {
         methods: ['POST'],
         handler: async () => jsonResponse(await manager.clearAllTrash()),
       },
+      {
+        path: '/api/simple-sync/analyze',
+        methods: ['POST'],
+        handler: async (req) => {
+          const body = await readJsonBody(req)
+          const res = await manager.analyzeResult({
+            id: body.id || null,
+            useModel: body.useModel !== false,
+          })
+          return jsonResponse(res)
+        },
+      },
     ]
 
     innerCtx.effect(() => {

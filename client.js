@@ -2882,8 +2882,28 @@ window.__ModuleLoader__.load({
                               h('span', null, t('records.warningsToggle', { count: warnings.length })),
                             ),
                             expanded
-                              ? h('ul', { className: 'ssync-warnList' },
-                                  warnings.map((w, wi) => h('li', { key: wi }, typeof w === 'string' ? w : JSON.stringify(w))),
+                              ? h('div', { className: 'ssync-warnDetailBox' },
+                                  Array.isArray(rec.diagnostics) && rec.diagnostics.length > 0
+                                    ? h('ul', { className: 'ssync-warnList' },
+                                        rec.diagnostics.map((d, di) =>
+                                          h('li', { key: di },
+                                            h('div', null,
+                                              `[${d.module || 'sync'}/${d.action || 'info'}] ${d.target ? d.target + ' — ' : ''}${d.message || ''}`,
+                                            ),
+                                            d.hint
+                                              ? h('div', { className: 'ssync-muted', style: { fontSize: '11px', marginTop: '2px' } }, `建议：${d.hint}`)
+                                              : null,
+                                          ),
+                                        ),
+                                      )
+                                    : h('ul', { className: 'ssync-warnList' },
+                                        warnings.map((w, wi) => h('li', { key: wi }, typeof w === 'string' ? w : JSON.stringify(w))),
+                                      ),
+                                  rec.analysis
+                                    ? h('div', { className: 'ssync-muted', style: { fontSize: '11px', marginTop: '6px', whiteSpace: 'pre-wrap' } },
+                                        rec.analysis.rawText || `${rec.analysis.summary || ''}\n${rec.analysis.impact || ''}\n${(rec.analysis.actions || []).map((a) => `• ${a}`).join('\n')}`,
+                                      )
+                                    : null,
                                 )
                               : null,
                           )

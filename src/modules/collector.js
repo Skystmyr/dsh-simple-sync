@@ -1222,7 +1222,9 @@ async function applyConfigModule(env, ctx, relPath, buffer, { trashRoot }) {
 
   const editor = getService(ctx, 'configEditor')
   if (editor && (typeof editor.editRow === 'function' || typeof editor.insert === 'function')) {
-    const rawEntries = typeof editor.configuration === 'function' ? await editor.configuration().catch(() => []) : []
+    const rawEntries = typeof editor.configuration === 'function'
+      ? await Promise.resolve().then(() => editor.configuration()).catch(() => [])
+      : []
     const entryById = new Map()
     for (const item of Array.isArray(rawEntries) ? rawEntries : []) {
       const e = item?.entry

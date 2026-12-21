@@ -15,6 +15,7 @@ import { detectSystemProxy } from './proxy.js'
 import { createWebDavAdapter } from './adapters/webdav.js'
 import { createGitAdapter } from './adapters/git.js'
 import { runSyncEngine } from './engine.js'
+import { diagnoseWarnings, analyzeSyncResult } from './diagnostics.js'
 import {
   collectLocalItems,
   applyRemoteWrite,
@@ -83,6 +84,9 @@ export function createDefaultConfig() {
       onStartup: false,
       startupDelaySec: 20,
       intervalMinutes: 0,
+    },
+    diagnostics: {
+      autoAnalyzeOnFailure: false,
     },
   }
 }
@@ -428,10 +432,16 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       }
 
       const allWarnings = [...collectWarnings, ...applyWarnings, ...(engineResult.warnings || [])]
+      const diagnostics = diagnoseWarnings(allWarnings, { error: engineResult.error || null })
       const finalResult = {
         ...engineResult,
         backend,
         warnings: allWarnings,
+        diagnostics,
+      }
+
+      if (!dryRun && cfg.diagnostics?.autoAnalyzeOnFailure && (Number(engineResult.stats?.failed || 0) > 0 || engineResult.ok === false)) {
+        finalResult.analysis = await analyzeSyncResult(ctx, finalResult, { useModel: true }).catch(() => null)
       }
 
       if (!dryRun) {
@@ -544,6 +554,17 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
     return { cleared }
   }
 
+  async function analyzeResult({ id = null, useModel = true } = {}) {
+    const history = await loadHistory()
+    const target = id
+      ? (history.find((h) => h.id === id) || (lastResult?.id === id ? lastResult : null))
+      : (lastResult || history[0] || null)
+    if (!target) {
+      return { ok: false, error: '暂无可分析的同步记录。' }
+    }
+    return analyzeSyncResult(ctx, target, { useModel })
+  }
+
   return {
     env,
     loadConfig,
@@ -557,6 +578,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
     getTrash,
     restoreTrash,
     clearAllTrash,
+    analyzeResult,
     isRunning: () => running,
   }
 }
