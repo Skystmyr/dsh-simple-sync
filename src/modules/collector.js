@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 import {
   atomicWriteFile,
   atomicWriteJson,
@@ -535,6 +539,37 @@ async function collectPluginsModule(env, ctx, cfg, items, warnings) {
   items.set('meta/plugins.json', makeJsonItem('meta/plugins.json', payload, pkgStat?.mtimeMs || Date.now()))
 }
 
+async function handleLocalLinkPluginUpdate(bundleName, localDir, cfg, warnings) {
+  const isGitRepo = fsSync.existsSync(path.join(localDir, '.git'))
+  if (!isGitRepo) {
+    warnings.push(`本地 link 插件 "${bundleName}" 仅同步清单与启停状态，源码目录 (${localDir}) 非 Git 仓库，需手动同步代码`)
+    return
+  }
+  if (cfg?.autoPullLocalLinkPlugins === true) {
+    try {
+      const { stdout: statusOut } = await execFileAsync('git', ['-C', localDir, 'status', '--porcelain'], {
+        timeout: 10000,
+        windowsHide: true,
+      })
+      if (String(statusOut || '').trim()) {
+        warnings.push(`本地 link 插件 "${bundleName}" 工作区有未提交改动，已跳过自动 git pull (${localDir})`)
+        return
+      }
+      const { stdout: pullOut } = await execFileAsync('git', ['-C', localDir, 'pull', '--ff-only'], {
+        timeout: 15000,
+        windowsHide: true,
+      })
+      if (!/already up to date/i.test(String(pullOut || ''))) {
+        warnings.push(`本地 link 插件 "${bundleName}" 已自动执行 git pull 更新源码，重启 DSH 后生效 (${localDir})`)
+      }
+    } catch (err) {
+      warnings.push(`本地 link 插件 "${bundleName}" 自动 git pull 失败 (${err?.message || String(err)})，请手动在 ${localDir} 更新`)
+    }
+    return
+  }
+  warnings.push(`本地 link 插件 "${bundleName}" 仅同步清单与启停状态，源码需手动在 ${localDir} 执行 git pull（或在配置开启 autoPullLocalLinkPlugins）`)
+}
+
 async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
   const warnings = []
   const remote = JSON.parse(buffer.toString('utf8'))
@@ -617,6 +652,14 @@ async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
           warnings.push(`安装插件包 "${bundleName}" 失败: ${reason}`)
         }
       }
+    }
+
+    // 1.5) Notify or optionally auto-pull local link plugins (source code is not synced by meta/plugins.json)
+    for (const [depName, dep] of Object.entries(remoteDeps)) {
+      if (!dep?.isLocalLink) continue
+      const expanded = fromPortablePath(dep.portablePath || '', env, cfg?.pathMappings)
+      if (!expanded || !fsSync.existsSync(expanded)) continue
+      await handleLocalLinkPluginUpdate(depName, expanded, cfg, warnings)
     }
 
     // 2) Remove profile-installed removable bundles removed remotely (never remove @deepseek-ai/* or self)
@@ -861,6 +904,31 @@ function isSessionCurrentlyActive(ctx, sessionId) {
   return false
 }
 
+async function refreshSessionProjCache(ctx, sessionId) {
+  const cache = getService(ctx, 'sessionProjectionCache')
+  if (!cache || typeof cache.coldSnapshot !== 'function') return
+  try {
+    if (cache.coldSnapshot.length === 1) {
+      await cache.coldSnapshot(sessionId)
+    } else {
+      const persistence = getService(ctx, 'sessionPersistence')
+      if (persistence && typeof persistence.open === 'function') {
+        const readHandle = await persistence.open(sessionId, 'read')
+        try {
+          const { events } = typeof readHandle.read === 'function' ? await readHandle.read(0) : { events: [] }
+          if (readHandle.header) {
+            await cache.coldSnapshot(readHandle.header, readHandle.inheritedEventCount ?? 0, events ?? [])
+          }
+        } finally {
+          await readHandle.close().catch(() => {})
+        }
+      }
+    }
+  } catch {
+    // Best-effort projection cache refresh
+  }
+}
+
 async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mtimeMs }) {
   const warnings = []
   const { sessionId, targetAbsPath, autoMappedWarning } = await resolveSessionTargetPath(env, ctx, cfg, relPath)
@@ -877,6 +945,7 @@ async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mt
     const dt = new Date(mtimeMs)
     await fs.utimes(targetAbsPath, dt, dt).catch(() => {})
   }
+  await refreshSessionProjCache(ctx, sessionId)
   const st = await statSafe(targetAbsPath)
   return { applied: true, warnings, localSize: st?.size ?? buffer.length, localMtimeMs: st?.mtimeMs ?? mtimeMs ?? Date.now() }
 }
@@ -894,6 +963,11 @@ async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot }) {
     }
     await fs.unlink(targetAbsPath).catch(() => {})
     await removeEmptyParentDirs(path.dirname(targetAbsPath), path.join(env.dshHome, 'sessions'))
+  }
+  // Also remove orphan projection cache so deleted sessions do not reappear as untitled/ungrouped
+  const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+  if (fsSync.existsSync(projCachePath)) {
+    await fs.unlink(projCachePath).catch(() => {})
   }
   return { deleted: true, warnings }
 }
@@ -966,6 +1040,7 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot }) {
     }
 
     const mappedOrderIds = []
+    const mappedWorkspaceSessions = []
     for (const rws of remoteWorkspaces) {
       const mapped = autoMapWorkspacePath(
         rws.portablePath,
@@ -988,11 +1063,13 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot }) {
       }
 
       const existing = currentByPath.get(normCmp(mapped.localPath)) || (rws.id ? currentById.get(rws.id) : null)
+      let targetWsId = existing?.id || null
       if (!existing) {
         try {
           const created = await wsReg.create({ path: mapped.localPath, title: rws.title || undefined })
           const createdId = created?.id || created?.workspaceId || rws.id
           if (createdId) {
+            targetWsId = createdId
             mappedOrderIds.push(createdId)
             currentByPath.set(normCmp(mapped.localPath), { id: createdId, path: mapped.localPath, title: rws.title })
           }
@@ -1009,6 +1086,13 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot }) {
           }
         }
       }
+      if (targetWsId && Array.isArray(rws.sessionIds) && rws.sessionIds.length > 0) {
+        mappedWorkspaceSessions.push({
+          wsId: targetWsId,
+          localPath: mapped.localPath,
+          sessionIds: rws.sessionIds,
+        })
+      }
     }
 
     // Reorder workspaces if insertBefore is available
@@ -1018,6 +1102,37 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot }) {
           await wsReg.insertBefore(mappedOrderIds[i], mappedOrderIds[i + 1])
         } catch {
           // Best-effort ordering
+        }
+      }
+    }
+
+    // Sync workspace -> sessionIds membership so pulled sessions stay grouped in their project
+    const remoteArchived = new Set(Array.isArray(remote?.archivedSessionIds) ? remote.archivedSessionIds : [])
+    if (typeof wsReg.list === 'function' && mappedWorkspaceSessions.length > 0) {
+      const liveWorkspaces = wsReg.list() || []
+      const liveById = new Map()
+      for (const lw of liveWorkspaces) {
+        const lwId = lw?.id || lw?.workspaceId
+        if (lwId) liveById.set(lwId, lw)
+      }
+      for (const entry of mappedWorkspaceSessions) {
+        const liveWs = liveById.get(entry.wsId)
+        if (!liveWs || typeof liveWs.attachSession !== 'function') continue
+        const rawCur = Array.isArray(liveWs.record?.sessionIds)
+          ? liveWs.record.sessionIds
+          : Array.isArray(liveWs.sessionIds)
+            ? liveWs.sessionIds
+            : []
+        const curSet = new Set(rawCur)
+        for (const sid of entry.sessionIds) {
+          if (!sid || curSet.has(sid) || remoteArchived.has(sid)) continue
+          try {
+            await liveWs.attachSession(sid)
+            wsReg.sessionPaths?.set?.(sid, entry.localPath)
+            curSet.add(sid)
+          } catch (err) {
+            warnings.push(`绑定会话 ${sid} 到工作区失败: ${err?.message || String(err)}`)
+          }
         }
       }
     }
@@ -1041,7 +1156,6 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot }) {
     }
 
     // Sync archived sessions
-    const remoteArchived = new Set(Array.isArray(remote?.archivedSessionIds) ? remote.archivedSessionIds : [])
     const localArchived = new Set(localState.archivedSessionIds || [])
     if (typeof wsReg.archiveSession === 'function') {
       for (const sid of remoteArchived) {
