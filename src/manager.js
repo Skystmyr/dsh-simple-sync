@@ -70,6 +70,8 @@ export function createDefaultConfig() {
       secrets: false,
     },
     excludeBackgroundSessions: true,
+    autoCreateMissingWorkspaces: true,
+    syncWorkspaceDeletions: true,
     attachmentMaxSizeMB: 25,
     pluginDataSelections: {
       mnemon: true,
@@ -378,6 +380,19 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       const applyWarnings = []
       let pendingWorkspaceState = null
       let workspaceAppliedInRun = false
+      let latestDeletedWorkspaces = baseline?.entries?.['meta/workspaces.json']?.deletedWorkspaces || null
+      // If local collection already generated new tombstones (or cleared old ones), seed latestDeletedWorkspaces from it
+      const localWsItem = localItems.get('meta/workspaces.json')
+      if (localWsItem && typeof localWsItem.readBuffer === 'function') {
+        try {
+          const parsedLocalWs = JSON.parse((await localWsItem.readBuffer()).toString('utf8'))
+          if (parsedLocalWs && typeof parsedLocalWs === 'object') {
+            latestDeletedWorkspaces = parsedLocalWs.deletedWorkspaces || {}
+          }
+        } catch {
+          // Ignore parse errors
+        }
+      }
       const downloadedSessions = []
       let effectiveCfg = cfg
 
@@ -407,12 +422,14 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             remoteMtimeMs,
             env,
             pathMappings: effectiveCfg?.pathMappings || {},
+            syncWorkspaceDeletions: effectiveCfg?.syncWorkspaceDeletions !== false,
           })
           if (!merged) return null
+          latestDeletedWorkspaces = merged.deletedWorkspaces || {}
           const mergedBuffer = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8')
           // On local-modified (remote unchanged), only re-apply locally if merged actually added
           // sessions into an existing local workspace; otherwise we only preserved unmapped remote
-          // workspaces for the upload and don't need to rewrite local workspace.json.
+          // workspaces or propagated tombstones for the upload and don't need to rewrite local workspace.json.
           let shouldApplyLocal = true
           if (reason === 'local-modified' && localObj) {
             const localWsByPath = new Map()
@@ -457,6 +474,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             mtimeMs: meta?.mtimeMs,
             secretsPassphrase,
             deferSessionMembership: true,
+            prevKnownWorkspaces: baseline?.entries?.['meta/workspaces.json']?.knownWorkspaces || null,
           })
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
           if (res?.updatedPathMappings) {
@@ -465,6 +483,9 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           }
           if (relPath === 'meta/workspaces.json') {
             workspaceAppliedInRun = true
+            if (res?.deletedWorkspaces) {
+              latestDeletedWorkspaces = res.deletedWorkspaces
+            }
             if (res?.pendingWorkspaceState) {
               pendingWorkspaceState = res.pendingWorkspaceState
             }
@@ -485,18 +506,29 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           return res
         },
         postSync: async () => {
-          if (!pendingWorkspaceState && downloadedSessions.length === 0) return null
+          const shouldRun =
+            Boolean(pendingWorkspaceState) ||
+            downloadedSessions.length > 0 ||
+            effectiveCfg.modules?.workspaces !== false ||
+            effectiveCfg.modules?.sessions !== false
+          if (!shouldRun) return null
           const postRes = await finalizeWorkspacesSync(env, ctx, effectiveCfg, {
             pendingWorkspaceState,
             downloadedSessions,
+            deletedWorkspaces: latestDeletedWorkspaces,
           })
           const baselineUpdates = {}
-          if (workspaceAppliedInRun && postRes?.localHash) {
-            baselineUpdates['meta/workspaces.json'] = {
-              localHash: postRes.localHash,
-              ...(postRes.localSize != null ? { localSize: postRes.localSize } : {}),
-              ...(postRes.localMtimeMs != null ? { localMtimeMs: Math.round(postRes.localMtimeMs) } : {}),
+          if (effectiveCfg.modules?.workspaces !== false) {
+            const wsPatch = {
+              knownWorkspaces: postRes?.knownWorkspaces || {},
+              deletedWorkspaces: postRes?.deletedWorkspaces || {},
             }
+            if (workspaceAppliedInRun && postRes?.localHash) {
+              wsPatch.localHash = postRes.localHash
+              if (postRes.localSize != null) wsPatch.localSize = postRes.localSize
+              if (postRes.localMtimeMs != null) wsPatch.localMtimeMs = Math.round(postRes.localMtimeMs)
+            }
+            baselineUpdates['meta/workspaces.json'] = wsPatch
           }
           return {
             warnings: postRes?.warnings || [],

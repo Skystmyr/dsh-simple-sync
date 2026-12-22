@@ -201,6 +201,8 @@ window.__ModuleLoader__.load({
       'content.excludeBgSessions': '过滤后台自动任务子会话（默认开启，排除 Mnemon 自动任务/评估会话）',
       'content.mod.workspaces': '工作区列表',
       'content.mod.workspacesDesc': '同步工作区记录并在跨机恢复时结合路径映射自动还原',
+      'content.autoCreateWorkspaces': '自动在本地创建缺失的工作区目录并注册（目标盘符不存在时跳过并提示）',
+      'content.syncWorkspaceDeletions': '同步工作区删除状态（仅移除 DSH 侧边栏记录，保留本地文件夹与文件）',
       'content.mod.skills': '技能（Skills）',
       'content.mod.skillsDesc': '同步个人与全局自定义技能目录',
       'content.mod.config': '核心配置',
@@ -451,6 +453,8 @@ window.__ModuleLoader__.load({
       'content.excludeBgSessions': 'Exclude background auto-task sub-sessions (on by default, skips Mnemon task/review/run)',
       'content.mod.workspaces': 'Workspaces',
       'content.mod.workspacesDesc': 'Sync workspace list and resolve cross-machine folders via path mappings',
+      'content.autoCreateWorkspaces': 'Auto-create missing local workspace directories and register them (skips if drive is missing)',
+      'content.syncWorkspaceDeletions': 'Sync workspace deletions across devices (removes DSH registration only, keeps local files)',
       'content.mod.skills': 'Skills',
       'content.mod.skillsDesc': 'Sync custom local and global skill directories',
       'content.mod.config': 'Core Configuration',
@@ -2452,6 +2456,28 @@ window.__ModuleLoader__.load({
                         onChange: (e) => updateDraft((d) => { d.excludeBackgroundSessions = e.target.checked }),
                       }),
                       h('span', null, t('content.excludeBgSessions')),
+                    ),
+                  )
+                : null,
+
+              // Sub-option: workspaces -> autoCreateMissingWorkspaces & syncWorkspaceDeletions
+              row.key === 'workspaces' && enabled
+                ? h('div', { className: 'ssync-modSub', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                    h('label', { className: 'ssync-checkLabel' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: cfg.autoCreateMissingWorkspaces !== false,
+                        onChange: (e) => updateDraft((d) => { d.autoCreateMissingWorkspaces = e.target.checked }),
+                      }),
+                      h('span', null, t('content.autoCreateWorkspaces')),
+                    ),
+                    h('label', { className: 'ssync-checkLabel' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: cfg.syncWorkspaceDeletions !== false,
+                        onChange: (e) => updateDraft((d) => { d.syncWorkspaceDeletions = e.target.checked }),
+                      }),
+                      h('span', null, t('content.syncWorkspaceDeletions')),
                     ),
                   )
                 : null,

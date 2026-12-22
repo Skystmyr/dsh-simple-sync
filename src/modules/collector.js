@@ -234,6 +234,8 @@ async function readWorkspaceListLocal(env, ctx) {
         }
         if (!existing.title && rec.title) existing.title = rec.title
         if (!existing.path && rec.path) existing.path = rec.path
+        if (!existing.createdAt && rec.createdAt) existing.createdAt = rec.createdAt
+        if (!existing.updatedAt && rec.updatedAt) existing.updatedAt = rec.updatedAt
       } else {
         const entry = {
           id,
@@ -981,29 +983,190 @@ function isSessionCurrentlyActive(ctx, sessionId) {
   return false
 }
 
-async function refreshSessionProjCache(ctx, sessionId) {
-  const cache = getService(ctx, 'sessionProjectionCache')
-  if (!cache || typeof cache.coldSnapshot !== 'function') return
+function getProjCacheTable(ctx) {
+  const storageDomain = getService(ctx, 'storageDomain')
+  if (!storageDomain || typeof storageDomain.get !== 'function') return null
   try {
-    if (cache.coldSnapshot.length === 1) {
-      await cache.coldSnapshot(sessionId)
-    } else {
-      const persistence = getService(ctx, 'sessionPersistence')
-      if (persistence && typeof persistence.open === 'function') {
-        const readHandle = await persistence.open(sessionId, 'read')
-        try {
-          const { events } = typeof readHandle.read === 'function' ? await readHandle.read(0) : { events: [] }
-          if (readHandle.header) {
-            await cache.coldSnapshot(readHandle.header, readHandle.inheritedEventCount ?? 0, events ?? [])
-          }
-        } finally {
-          await readHandle.close().catch(() => {})
+    const domain = storageDomain.get('session_projcache')
+    if (!domain || typeof domain.table !== 'function') return null
+    return domain.table('sessions') || null
+  } catch {
+    return null
+  }
+}
+
+async function deleteProjCacheEntry(env, ctx, sessionId) {
+  const table = getProjCacheTable(ctx)
+  if (table && typeof table.delete === 'function') {
+    await table.delete(sessionId).catch(() => {})
+  }
+  const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+  if (fsSync.existsSync(projCachePath)) {
+    await fs.unlink(projCachePath).catch(() => {})
+  }
+}
+
+function buildSessionSummaryFromObservation(ctx, obs, states) {
+  const header = obs?.header
+  if (!header?.id) return null
+  const metadata = states?.sessionListMetadata || obs?.projections?.values?.sessionListMetadata || null
+  const lastPromptAt = typeof metadata?.lastPromptAt === 'number' && Number.isFinite(metadata.lastPromptAt)
+    ? metadata.lastPromptAt
+    : 0
+  const updatedAt = Math.max(Number(header.createdAt) || 0, lastPromptAt)
+
+  let projections
+  const rawValues = obs?.projections?.values
+  if (rawValues && typeof rawValues === 'object') {
+    const projReg = getService(ctx, 'sessionProjections')
+    const allowedKeys = projReg && typeof projReg.summaryKeys === 'function'
+      ? projReg.summaryKeys()
+      : null
+    const values = {}
+    for (const [k, v] of Object.entries(rawValues)) {
+      if (allowedKeys && typeof allowedKeys.has === 'function' && !allowedKeys.has(k)) continue
+      values[k] = v
+    }
+    if (Object.keys(values).length > 0) {
+      projections = {
+        kind: 'cached',
+        asOfSeq: obs.projections.asOfSeq ?? -1,
+        values,
+      }
+    }
+  }
+
+  return {
+    sessionId: header.id,
+    updatedAt,
+    agentAvailable: false,
+    running: false,
+    blank: metadata?.blank ?? false,
+    ...(header.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
+    ...(header.origin !== undefined ? { origin: header.origin } : {}),
+    ...(header.cwd !== undefined ? { cwd: header.cwd } : {}),
+    ...(projections !== undefined ? { projections } : {}),
+  }
+}
+
+export async function refreshSessionProjCache(env, ctx, sessionId, { emitLive = true } = {}) {
+  if (!ctx || !sessionId || isSessionCurrentlyActive(ctx, sessionId)) {
+    return { refreshed: false }
+  }
+  const query = getService(ctx, 'sessionQuery')
+  if (!query || typeof query.observeSession !== 'function') {
+    return { refreshed: false }
+  }
+
+  let obs = null
+  try {
+    obs = await query.observeSession(sessionId, { projectionMode: 'all' })
+    const header = obs?.header
+    if (!header?.id) return { refreshed: false }
+
+    const snapshot = typeof obs.data?.getStates === 'function' ? obs.data.getStates() : null
+    const rows = {}
+    if (snapshot?.meta && snapshot?.states) {
+      for (const [key, meta] of Object.entries(snapshot.meta)) {
+        if (meta?.stateVersion === undefined) continue
+        rows[key] = {
+          ver: meta.stateVersion,
+          seq: meta.seq,
+          val: structuredClone(snapshot.states[key]),
         }
       }
     }
+
+    const identity = {
+      formatVersion: header.version,
+      createdAt: header.createdAt,
+      ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
+      isSeeded: Boolean(header.isSeeded),
+      inheritedEventCount: Number(obs.inheritedEventCount) || 0,
+    }
+    const record = { identity, rows }
+
+    const table = getProjCacheTable(ctx)
+    if (table && typeof table.put === 'function') {
+      await table.put(header.id, record)
+    } else if (env?.dshHome) {
+      const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${header.id}.json`)
+      await atomicWriteJson(projCachePath, { version: 7, record })
+    }
+
+    const summary = buildSessionSummaryFromObservation(ctx, obs, snapshot?.states)
+    if (emitLive && summary && typeof ctx.emit === 'function') {
+      try {
+        ctx.emit('api-session/added', summary)
+        if (summary.updatedAt > 0) {
+          ctx.emit('api-session/activity', header.id, summary.updatedAt)
+        }
+      } catch {
+        // Best-effort live sidebar notification
+      }
+    }
+
+    return {
+      refreshed: true,
+      sessionId: header.id,
+      updatedAt: summary?.updatedAt || header.createdAt || 0,
+    }
   } catch {
-    // Best-effort projection cache refresh
+    // Best-effort projection cache rebuild
+    return { refreshed: false }
+  } finally {
+    try {
+      obs?.[Symbol.dispose]?.()
+    } catch {
+      // Ignore disposal errors
+    }
   }
+}
+
+export async function backfillMissingProjCaches(env, ctx, cfg, { maxCount = 50 } = {}) {
+  const table = getProjCacheTable(ctx)
+  const query = getService(ctx, 'sessionQuery')
+  if (!table || typeof table.get !== 'function' || !query || typeof query.observeSession !== 'function') {
+    return 0
+  }
+
+  const sessionsRoot = path.join(env.dshHome, 'sessions')
+  let wsDirs
+  try {
+    wsDirs = await fs.readdir(sessionsRoot, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+
+  const excludeBg = cfg?.excludeBackgroundSessions !== false
+  const missing = []
+  for (const wsDir of wsDirs) {
+    if (!wsDir.isDirectory() || isExcludedPath(wsDir.name)) continue
+    let sessEntries
+    try {
+      sessEntries = await fs.readdir(path.join(sessionsRoot, wsDir.name), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of sessEntries) {
+      const sid = entry.name
+      if (!entry.isDirectory() || isExcludedPath(sid)) continue
+      if (excludeBg && isBackgroundSessionId(sid)) continue
+      if (isSessionCurrentlyActive(ctx, sid)) continue
+      if (!table.get(sid)) {
+        missing.push(sid)
+        if (missing.length >= maxCount) break
+      }
+    }
+    if (missing.length >= maxCount) break
+  }
+
+  let rebuilt = 0
+  for (const sid of missing) {
+    const res = await refreshSessionProjCache(env, ctx, sid, { emitLive: true })
+    if (res?.refreshed) rebuilt++
+  }
+  return rebuilt
 }
 
 async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mtimeMs }) {
@@ -1026,14 +1189,11 @@ async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mt
     const dt = new Date(mtimeMs)
     await fs.utimes(targetAbsPath, dt, dt).catch(() => {})
   }
-  // Invalidate stale projection cache when overwriting an existing session so DSH re-folds fresh content
+  // Invalidate stale projection cache (both in-memory KvTable and disk) BEFORE rebuilding
   if (existedBefore) {
-    const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-    if (fsSync.existsSync(projCachePath)) {
-      await fs.unlink(projCachePath).catch(() => {})
-    }
+    await deleteProjCacheEntry(env, ctx, sessionId)
   }
-  await refreshSessionProjCache(ctx, sessionId)
+  await refreshSessionProjCache(env, ctx, sessionId, { emitLive: true })
   const st = await statSafe(targetAbsPath)
   return {
     applied: true,
@@ -1060,10 +1220,14 @@ async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot }) {
     await fs.unlink(targetAbsPath).catch(() => {})
     await removeEmptyParentDirs(path.dirname(targetAbsPath), path.join(env.dshHome, 'sessions'))
   }
-  // Also remove orphan projection cache so deleted sessions do not reappear as untitled/ungrouped
-  const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-  if (fsSync.existsSync(projCachePath)) {
-    await fs.unlink(projCachePath).catch(() => {})
+  // Also remove orphan projection cache from both memory and disk so deleted sessions do not reappear
+  await deleteProjCacheEntry(env, ctx, sessionId)
+  if (ctx && typeof ctx.emit === 'function') {
+    try {
+      ctx.emit('api-session/removed', sessionId)
+    } catch {
+      // Best-effort live notification
+    }
   }
   return { deleted: true, warnings }
 }
@@ -1083,17 +1247,155 @@ async function collectAttachmentsModule(env, cfg, items) {
 
 // ---- Module 4: meta/workspaces.json ----------------------------------------
 
-export async function collectWorkspacesPayload(env, ctx, cfg) {
+const WS_TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000
+const WS_TOMBSTONE_MAX_ENTRIES = 200
+
+function parseTimestampMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val)
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val)
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms)
+  }
+  return 0
+}
+
+function canAutoCreateDirectory(localPath, env = {}) {
+  const raw = String(localPath || '').trim()
+  if (!raw) return { ok: false, reason: 'empty-path' }
+  if (/\$\{[A-Z0-9_]+\}/.test(raw)) return { ok: false, reason: 'unexpanded-var' }
+  const isWin = (env?.platform || process.platform) === 'win32'
+  if (isWin) {
+    if (!/^[A-Za-z]:[\\/]/.test(raw)) {
+      return { ok: false, reason: 'not-absolute-win' }
+    }
+    const trimmed = raw.replace(/[\\/]+$/, '')
+    if (trimmed.length <= 2) {
+      return { ok: false, reason: 'drive-root' }
+    }
+    const driveRoot = `${raw[0].toUpperCase()}:\\`
+    if (!fsSync.existsSync(driveRoot)) {
+      return { ok: false, reason: 'missing-drive', driveRoot }
+    }
+    return { ok: true }
+  }
+  if (!raw.startsWith('/') || raw === '/') {
+    return { ok: false, reason: 'not-absolute-posix' }
+  }
+  return { ok: true }
+}
+
+function normalizeDeletedWorkspacesMap(raw, nowMs = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const entries = []
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object') continue
+    const portablePath = String(v.portablePath || k || '').trim()
+    const key = normWsPathKey(portablePath || k)
+    if (!key) continue
+    const deletedAtMs = parseTimestampMs(v.deletedAtMs)
+    if (deletedAtMs <= 0) continue
+    if (nowMs - deletedAtMs > WS_TOMBSTONE_TTL_MS) continue
+    entries.push([
+      key,
+      {
+        id: String(v.id || ''),
+        portablePath: portablePath || key,
+        title: String(v.title || ''),
+        deletedAtMs,
+        deletedBy: String(v.deletedBy || ''),
+      },
+    ])
+  }
+  entries.sort((a, b) => b[1].deletedAtMs - a[1].deletedAtMs || a[0].localeCompare(b[0]))
+  const kept = entries.slice(0, WS_TOMBSTONE_MAX_ENTRIES)
+  kept.sort((a, b) => a[0].localeCompare(b[0]))
+  const out = {}
+  for (const [k, v] of kept) {
+    out[k] = v
+  }
+  return out
+}
+
+export function buildKnownWorkspacesMap(workspaces = [], env = {}, cfg = {}) {
+  const out = {}
+  for (const ws of Array.isArray(workspaces) ? workspaces : []) {
+    if (!ws || typeof ws !== 'object') continue
+    const portablePath = ws.portablePath || (ws.path ? toPortablePath(ws.path, env, cfg?.pathMappings) : '')
+    const pKey = normWsPathKey(portablePath)
+    if (!pKey) continue
+    out[pKey] = {
+      id: String(ws.id || ''),
+      portablePath,
+      title: String(ws.title || ''),
+      createdAtMs: parseTimestampMs(ws.createdAtMs || ws.createdAt),
+    }
+  }
+  return out
+}
+
+export async function collectWorkspacesPayload(env, ctx, cfg, options = {}) {
   const data = await readWorkspaceListLocal(env, ctx)
   const wsStat = await statSafe(data.wsJsonPath)
-  if (data.workspaces.length === 0 && !data.wsJson) return null
+  const baselineEntry = options?.baseline?.entries?.['meta/workspaces.json'] || null
+  const prevKnown = options?.knownWorkspaces ?? baselineEntry?.knownWorkspaces ?? null
+  const prevDeleted = normalizeDeletedWorkspacesMap(
+    options?.deletedWorkspaces ?? baselineEntry?.deletedWorkspaces ?? null,
+  )
 
-  const workspaces = data.workspaces.map((ws) => ({
-    id: ws.id,
-    title: ws.title || '',
-    portablePath: toPortablePath(ws.path, env, cfg?.pathMappings),
-    sessionIds: Array.isArray(ws.sessionIds) ? ws.sessionIds : [],
-  }))
+  const workspaces = data.workspaces.map((ws) => {
+    const entry = {
+      id: ws.id,
+      title: ws.title || '',
+      portablePath: toPortablePath(ws.path, env, cfg?.pathMappings),
+      sessionIds: Array.isArray(ws.sessionIds) ? ws.sessionIds : [],
+    }
+    const createdAtMs = parseTimestampMs(ws.createdAt)
+    if (createdAtMs > 0) entry.createdAtMs = createdAtMs
+    return entry
+  })
+
+  // Detect explicit local workspace deletions by comparing against the last synced knownWorkspaces baseline.
+  // Workspaces that were never in knownWorkspaces (e.g., unmapped remote workspaces or first run after upgrade)
+  // are NEVER marked as deleted here.
+  const deletedWorkspaces = { ...prevDeleted }
+  const currentByKey = new Map()
+  const currentIds = new Set()
+  for (const ws of workspaces) {
+    const pKey = normWsPathKey(ws.portablePath)
+    if (pKey) currentByKey.set(pKey, ws)
+    if (ws.id) currentIds.add(ws.id)
+  }
+
+  // If a previously deleted workspace was re-created locally (newer createdAtMs), clear its tombstone
+  for (const [pKey, tomb] of Object.entries(deletedWorkspaces)) {
+    const cur = currentByKey.get(pKey)
+    if (cur && (cur.createdAtMs || 0) > tomb.deletedAtMs) {
+      delete deletedWorkspaces[pKey]
+    }
+  }
+
+  if (cfg?.syncWorkspaceDeletions !== false && prevKnown && typeof prevKnown === 'object') {
+    const nowMs = Date.now()
+    for (const [rawKey, prev] of Object.entries(prevKnown)) {
+      if (!prev || typeof prev !== 'object') continue
+      const pKey = normWsPathKey(prev.portablePath || rawKey)
+      if (!pKey) continue
+      const stillExists = currentByKey.has(pKey) || (prev.id && currentIds.has(prev.id))
+      if (!stillExists && !deletedWorkspaces[pKey]) {
+        const deletedAtMs = Math.max(nowMs, (parseTimestampMs(prev.createdAtMs) || 0) + 1)
+        deletedWorkspaces[pKey] = {
+          id: String(prev.id || ''),
+          portablePath: String(prev.portablePath || rawKey),
+          title: String(prev.title || ''),
+          deletedAtMs,
+          deletedBy: String(cfg?.deviceName || ''),
+        }
+      }
+    }
+  }
+
+  const normalizedDeleted = normalizeDeletedWorkspacesMap(deletedWorkspaces)
+  if (workspaces.length === 0 && !data.wsJson && Object.keys(normalizedDeleted).length === 0) return null
 
   const payload = {
     schemaVersion: 1,
@@ -1102,13 +1404,20 @@ export async function collectWorkspacesPayload(env, ctx, cfg) {
     archivedSessionIds: data.archivedSessionIds,
     pinnedSessionIds: data.pinnedSessionIds,
     workspaces,
+    ...(Object.keys(normalizedDeleted).length > 0 ? { deletedWorkspaces: normalizedDeleted } : {}),
   }
   const item = makeJsonItem('meta/workspaces.json', payload, wsStat?.mtimeMs || Date.now())
-  return { payload, item, mtimeMs: wsStat?.mtimeMs || Date.now() }
+  return {
+    payload,
+    item,
+    mtimeMs: wsStat?.mtimeMs || Date.now(),
+    knownWorkspaces: buildKnownWorkspacesMap(workspaces, env, cfg),
+    deletedWorkspaces: normalizedDeleted,
+  }
 }
 
-async function collectWorkspacesModule(env, ctx, cfg, items) {
-  const collected = await collectWorkspacesPayload(env, ctx, cfg)
+async function collectWorkspacesModule(env, ctx, cfg, items, baseline = null) {
+  const collected = await collectWorkspacesPayload(env, ctx, cfg, { baseline })
   if (!collected) return
   items.set('meta/workspaces.json', collected.item)
 }
@@ -1131,14 +1440,16 @@ function normWsPathKey(p) {
 
 /**
  * Structurally merge two meta/workspaces.json payloads so two devices never wipe out
- * each other's workspace registrations, sessionIds memberships, or archivedSessionIds.
+ * each other's workspace registrations, sessionIds memberships, or archivedSessionIds,
+ * while propagating explicit workspace deletions via tombstones (`deletedWorkspaces`).
  *
  * - On conflict (both modified or no prior baseline): full union of workspaces,
- *   per-workspace sessionIds, archivedSessionIds, and pinnedSessionIds.
+ *   per-workspace sessionIds, archivedSessionIds, pinnedSessionIds, and deletedWorkspaces.
  * - On local-modified (remote unchanged): preserves any remote workspace whose
- *   directory does not exist locally (unmapped) and preserves remote-only/background
- *   archivedSessionIds so a device missing a folder never deletes another device's
- *   workspace or unarchives its background tasks.
+ *   directory does not exist locally (unmapped) unless it has an explicit tombstone,
+ *   and preserves remote-only/background archivedSessionIds.
+ * - Tombstone resolution: a tombstone removes a matching workspace if `deletedAtMs >= createdAtMs`;
+ *   re-creating a workspace after deletion (`createdAtMs > deletedAtMs`) clears the older tombstone.
  */
 export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {}) {
   const {
@@ -1147,6 +1458,7 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     remoteMtimeMs = 0,
     env = {},
     pathMappings = {},
+    syncWorkspaceDeletions = true,
   } = options
   const localObj = localPayload && typeof localPayload === 'object' ? localPayload : null
   const remoteObj = remotePayload && typeof remotePayload === 'object' ? remotePayload : null
@@ -1158,6 +1470,15 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
   const localWsList = Array.isArray(localObj.workspaces) ? localObj.workspaces : []
   const remoteWsList = Array.isArray(remoteObj.workspaces) ? remoteObj.workspaces : []
 
+  // Merge workspace deletion tombstones (keep newest deletedAtMs per portablePath key)
+  const mergedDeleted = normalizeDeletedWorkspacesMap(remoteObj.deletedWorkspaces)
+  const localDeleted = normalizeDeletedWorkspacesMap(localObj.deletedWorkspaces)
+  for (const [k, tomb] of Object.entries(localDeleted)) {
+    if (!mergedDeleted[k] || tomb.deletedAtMs > mergedDeleted[k].deletedAtMs) {
+      mergedDeleted[k] = tomb
+    }
+  }
+
   const mergedWorkspaces = []
   const byPathKey = new Map()
   const byId = new Map()
@@ -1167,12 +1488,14 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     const pKey = normWsPathKey(ws.portablePath)
     const existing = (pKey && byPathKey.get(pKey)) || (ws.id && byId.get(ws.id)) || null
     const incomingIds = dedupeStrings(ws.sessionIds)
+    const incomingCreatedMs = parseTimestampMs(ws.createdAtMs || ws.createdAt)
     if (!existing) {
       const entry = {
         id: ws.id || '',
         title: ws.title || '',
         portablePath: ws.portablePath || '',
         sessionIds: incomingIds,
+        ...(incomingCreatedMs > 0 ? { createdAtMs: incomingCreatedMs } : {}),
       }
       mergedWorkspaces.push(entry)
       if (pKey) byPathKey.set(pKey, entry)
@@ -1189,13 +1512,16 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
         existing.id = ws.id
         byId.set(existing.id, existing)
       }
+      const prevCreatedMs = parseTimestampMs(existing.createdAtMs)
+      const bestCreatedMs = Math.max(prevCreatedMs, incomingCreatedMs)
+      if (bestCreatedMs > 0) existing.createdAtMs = bestCreatedMs
       existing.sessionIds = dedupeStrings([...existing.sessionIds, ...incomingIds])
     }
   }
 
   if (isLocalOnlyEdit) {
     // Local is authoritative for workspaces that exist locally, but preserve remote workspaces
-    // whose folders are absent on this machine (unmapped) so they are never deleted remotely.
+    // whose folders are absent on this machine (unmapped) unless explicitly tombstoned.
     for (const lws of localWsList) {
       addOrMergeWs(lws, true)
     }
@@ -1206,6 +1532,12 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     }))
     for (const rws of remoteWsList) {
       const pKey = normWsPathKey(rws.portablePath)
+      if (syncWorkspaceDeletions && pKey && mergedDeleted[pKey]) {
+        const rCreated = parseTimestampMs(rws.createdAtMs || rws.createdAt)
+        if (rCreated <= mergedDeleted[pKey].deletedAtMs) {
+          continue
+        }
+      }
       const matchedLocally = (pKey && byPathKey.has(pKey)) || (rws.id && byId.has(rws.id))
       if (matchedLocally) {
         // Keep union of sessionIds if remote had sessions not yet reflected locally
@@ -1224,6 +1556,33 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     const secondary = remoteNewer ? localWsList : remoteWsList
     for (const ws of primary) addOrMergeWs(ws, true)
     for (const ws of secondary) addOrMergeWs(ws, false)
+  }
+
+  // Resolve tombstones against alive workspaces:
+  // - If workspace was re-created AFTER deletion (createdAtMs > deletedAtMs), clear tombstone and keep alive.
+  // - Otherwise (deletedAtMs >= createdAtMs), tombstone wins and removes workspace.
+  let finalWorkspaces = mergedWorkspaces
+  if (syncWorkspaceDeletions && Object.keys(mergedDeleted).length > 0) {
+    finalWorkspaces = mergedWorkspaces.filter((ws) => {
+      const pKey = normWsPathKey(ws.portablePath)
+      let tombKey = pKey && mergedDeleted[pKey] ? pKey : null
+      if (!tombKey && ws.id) {
+        for (const [k, t] of Object.entries(mergedDeleted)) {
+          if (t.id && t.id === ws.id) {
+            tombKey = k
+            break
+          }
+        }
+      }
+      if (!tombKey) return true
+      const tomb = mergedDeleted[tombKey]
+      const wsCreated = parseTimestampMs(ws.createdAtMs || ws.createdAt)
+      if (wsCreated > tomb.deletedAtMs) {
+        delete mergedDeleted[tombKey]
+        return true
+      }
+      return false
+    })
   }
 
   // Merge archivedSessionIds:
@@ -1262,7 +1621,8 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     ...(isLocalOnlyEdit ? [] : Array.isArray(remoteObj.pinnedSessionIds) ? remoteObj.pinnedSessionIds : []),
   ]).filter((sid) => !archivedSet.has(sid))
 
-  const mergedWorkspaceIds = dedupeStrings(mergedWorkspaces.map((w) => w.id).filter(Boolean))
+  const mergedWorkspaceIds = dedupeStrings(finalWorkspaces.map((w) => w.id).filter(Boolean))
+  const finalDeleted = normalizeDeletedWorkspacesMap(mergedDeleted)
 
   return {
     schemaVersion: 1,
@@ -1270,7 +1630,8 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     workspaceIds: mergedWorkspaceIds,
     archivedSessionIds: mergedArchived,
     pinnedSessionIds: mergedPinned,
-    workspaces: mergedWorkspaces,
+    workspaces: finalWorkspaces,
+    ...(Object.keys(finalDeleted).length > 0 ? { deletedWorkspaces: finalDeleted } : {}),
   }
 }
 
@@ -1333,7 +1694,9 @@ async function applyWorkspaceSessionMembership(env, ctx, cfg, pendingState, down
         ...(Array.isArray(liveWs.sessionIds) ? liveWs.sessionIds : []),
         ...(Array.isArray(wsTableRec?.sessionIds) ? wsTableRec.sessionIds : []),
       ])
-      for (const sid of entry.sessionIds) {
+      // Iterate in reverse because DSH's WorkspaceEntity.attachSession prepends to the front of sessionIds
+      for (let idx = entry.sessionIds.length - 1; idx >= 0; idx--) {
+        const sid = entry.sessionIds[idx]
         if (!sid || curSet.has(sid) || remoteArchived.has(sid) || isBackgroundSessionId(sid)) continue
         try {
           await liveWs.attachSession(sid)
@@ -1455,27 +1818,49 @@ async function applyWorkspaceSessionMembership(env, ctx, cfg, pendingState, down
   }
 }
 
-export async function finalizeWorkspacesSync(env, ctx, cfg, { pendingWorkspaceState = null, downloadedSessions = [] } = {}) {
+export async function finalizeWorkspacesSync(
+  env,
+  ctx,
+  cfg,
+  { pendingWorkspaceState = null, downloadedSessions = [], deletedWorkspaces = null } = {},
+) {
   const warnings = []
-  if (!pendingWorkspaceState && (!downloadedSessions || downloadedSessions.length === 0)) {
-    return { warnings, localHash: null, localMtimeMs: null, localSize: null }
+  if (pendingWorkspaceState || (downloadedSessions && downloadedSessions.length > 0)) {
+    await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, downloadedSessions, warnings)
   }
-  await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, downloadedSessions, warnings)
-  const collected = await collectWorkspacesPayload(env, ctx, cfg)
+  if (cfg?.modules?.sessions !== false) {
+    await backfillMissingProjCaches(env, ctx, cfg).catch(() => 0)
+  }
+  const normalizedDeleted = normalizeDeletedWorkspacesMap(deletedWorkspaces)
+  const collected = await collectWorkspacesPayload(env, ctx, cfg, {
+    knownWorkspaces: null,
+    deletedWorkspaces: normalizedDeleted,
+  })
   return {
     warnings,
     localHash: collected?.item?.sha256 || null,
     localMtimeMs: collected?.mtimeMs || null,
     localSize: collected?.item?.size || null,
+    knownWorkspaces: collected?.knownWorkspaces || {},
+    deletedWorkspaces: collected?.deletedWorkspaces || normalizedDeleted,
   }
 }
 
-async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSessionMembership = false }) {
+async function applyWorkspacesModule(
+  env,
+  ctx,
+  cfg,
+  buffer,
+  { trashRoot, deferSessionMembership = false, prevKnownWorkspaces = null },
+) {
   const warnings = []
   const unmappedWorkspaces = []
   const newPathMappings = {}
   const remote = JSON.parse(buffer.toString('utf8'))
   const remoteWorkspaces = Array.isArray(remote?.workspaces) ? remote.workspaces : []
+  const remoteDeleted = normalizeDeletedWorkspacesMap(remote?.deletedWorkspaces)
+  const autoCreateMissing = cfg?.autoCreateMissingWorkspaces !== false
+  const syncDeletions = cfg?.syncWorkspaceDeletions !== false
   const wsJsonPath = path.join(env.dshHome, 'storages', 'workspace.json')
 
   if (trashRoot && fsSync.existsSync(wsJsonPath)) {
@@ -1488,6 +1873,54 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSe
   const normCmp = (p) => {
     const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
     return isWin ? s.toLowerCase() : s
+  }
+
+  const resolveOrCreateWorkspacePath = async (rws, existingWorkspaces, skipVerb) => {
+    const mapped = autoMapWorkspacePath(
+      rws.portablePath,
+      rws.title,
+      env,
+      existingWorkspaces,
+      cfg?.pathMappings,
+    )
+    if (mapped.status !== 'unmapped') return mapped
+    if (!autoCreateMissing) {
+      unmappedWorkspaces.push({
+        title: rws.title || '',
+        portablePath: rws.portablePath,
+        attemptedLocalPath: mapped.localPath,
+      })
+      warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过${skipVerb}`)
+      return null
+    }
+    const dirCheck = canAutoCreateDirectory(mapped.localPath, env)
+    if (!dirCheck.ok) {
+      unmappedWorkspaces.push({
+        title: rws.title || '',
+        portablePath: rws.portablePath,
+        attemptedLocalPath: mapped.localPath,
+      })
+      if (dirCheck.reason === 'missing-drive') {
+        warnings.push(
+          `工作区 "${rws.title || rws.portablePath}" 目标盘符 ${dirCheck.driveRoot} 在本机不存在 (${mapped.localPath})，已跳过${skipVerb}，可在路径映射中手动指定本地目录`,
+        )
+      } else {
+        warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过${skipVerb}`)
+      }
+      return null
+    }
+    try {
+      await fs.mkdir(mapped.localPath, { recursive: true })
+      return { localPath: mapped.localPath, status: 'created' }
+    } catch (err) {
+      unmappedWorkspaces.push({
+        title: rws.title || '',
+        portablePath: rws.portablePath,
+        attemptedLocalPath: mapped.localPath,
+      })
+      warnings.push(`自动创建工作区目录 "${mapped.localPath}" 失败: ${formatErrorReason(err)}`)
+      return null
+    }
   }
 
   if (wsReg && typeof wsReg.create === 'function') {
@@ -1506,25 +1939,43 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSe
       if (lwId) liveByIdBefore.set(lwId, lw)
     }
 
+    // 1) Delete locally registered workspaces that have an effective remote tombstone (keeps disk folder intact)
+    const deletedLocalIds = new Set()
+    if (syncDeletions && Object.keys(remoteDeleted).length > 0 && typeof wsReg.delete === 'function') {
+      const activeRemoteKeys = new Set(remoteWorkspaces.map((w) => normWsPathKey(w.portablePath)).filter(Boolean))
+      const activeRemoteIds = new Set(remoteWorkspaces.map((w) => w.id).filter(Boolean))
+      for (const lws of localState.workspaces) {
+        if (!lws?.id) continue
+        const lPortable = lws.path ? toPortablePath(lws.path, env, cfg?.pathMappings) : ''
+        const lKey = normWsPathKey(lPortable)
+        if ((lKey && activeRemoteKeys.has(lKey)) || activeRemoteIds.has(lws.id)) continue
+        const tomb = (lKey && remoteDeleted[lKey]) || Object.values(remoteDeleted).find((t) => t.id && t.id === lws.id)
+        if (!tomb) continue
+        const lCreatedMs = parseTimestampMs(lws.createdAt)
+        const prevKnown = (lKey && prevKnownWorkspaces?.[lKey]) || null
+        const sameAsLastSync = Boolean(
+          prevKnown &&
+          (lCreatedMs === 0 || (parseTimestampMs(prevKnown.createdAtMs) > 0 && parseTimestampMs(prevKnown.createdAtMs) === lCreatedMs)),
+        )
+        if (!sameAsLastSync && lCreatedMs > tomb.deletedAtMs) continue
+        try {
+          await wsReg.delete(lws.id)
+          deletedLocalIds.add(lws.id)
+          if (lws.path) currentByPath.delete(normCmp(lws.path))
+          currentById.delete(lws.id)
+        } catch (err) {
+          warnings.push(`同步删除工作区 "${lws.title || lws.path}" 失败: ${formatErrorReason(err)}`)
+        }
+      }
+    }
+
+    const remainingLocalWorkspaces = localState.workspaces.filter((w) => !deletedLocalIds.has(w.id))
+
     const mappedOrderIds = []
     const mappedWorkspaceSessions = []
     for (const rws of remoteWorkspaces) {
-      const mapped = autoMapWorkspacePath(
-        rws.portablePath,
-        rws.title,
-        env,
-        localState.workspaces,
-        cfg?.pathMappings,
-      )
-      if (mapped.status === 'unmapped') {
-        unmappedWorkspaces.push({
-          title: rws.title || '',
-          portablePath: rws.portablePath,
-          attemptedLocalPath: mapped.localPath,
-        })
-        warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过创建`)
-        continue
-      }
+      const mapped = await resolveOrCreateWorkspacePath(rws, remainingLocalWorkspaces, '创建')
+      if (!mapped) continue
       if (mapped.status === 'auto-mapped') {
         newPathMappings[rws.portablePath] = mapped.localPath
       }
@@ -1594,13 +2045,18 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSe
         ? { ...(cfg?.pathMappings || {}), ...newPathMappings }
         : undefined
     const effectiveCfg = updatedPathMappings ? { ...cfg, pathMappings: updatedPathMappings } : cfg
-    const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg)
+    const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg, {
+      knownWorkspaces: null,
+      deletedWorkspaces: remoteDeleted,
+    })
     const st = await statSafe(wsJsonPath)
     return {
       applied: true,
       warnings,
       unmappedWorkspaces,
       updatedPathMappings,
+      deletedWorkspaces: remoteDeleted,
+      knownWorkspaces: collectedAfter?.knownWorkspaces || {},
       pendingWorkspaceState: deferSessionMembership ? pendingWorkspaceState : null,
       localHash: collectedAfter?.item?.sha256 || null,
       localMtimeMs: st?.mtimeMs || Date.now(),
@@ -1621,34 +2077,31 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSe
     tables: { workspaces: {} },
   }
 
+  const existingTable = existingJson.tables?.workspaces || {}
+  const existingByPath = new Map()
+  for (const [id, rec] of Object.entries(existingTable)) {
+    if (rec?.path) existingByPath.set(normCmp(rec.path), { id, rec })
+  }
+
   const nextTables = {}
   const nextIds = []
   for (const rws of remoteWorkspaces) {
-    const mapped = autoMapWorkspacePath(
-      rws.portablePath,
-      rws.title,
-      env,
-      localState.workspaces,
-      cfg?.pathMappings,
-    )
-    if (mapped.status === 'unmapped') {
-      unmappedWorkspaces.push({
-        title: rws.title || '',
-        portablePath: rws.portablePath,
-        attemptedLocalPath: mapped.localPath,
-      })
-      warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过写入`)
-      continue
-    }
+    const mapped = await resolveOrCreateWorkspacePath(rws, localState.workspaces, '写入')
+    if (!mapped) continue
     if (mapped.status === 'auto-mapped') {
       newPathMappings[rws.portablePath] = mapped.localPath
     }
+    const prevRec = existingByPath.get(normCmp(mapped.localPath))?.rec || (rws.id ? existingTable[rws.id] : null)
     const id = rws.id || `ws-${nextIds.length + 1}`
     nextIds.push(id)
+    const createdAtIso = prevRec?.createdAt
+      || (parseTimestampMs(rws.createdAtMs) > 0 ? new Date(parseTimestampMs(rws.createdAtMs)).toISOString() : new Date().toISOString())
     nextTables[id] = {
       path: mapped.localPath,
       title: rws.title || path.basename(mapped.localPath),
       sessionIds: Array.isArray(rws.sessionIds) ? rws.sessionIds : [],
+      createdAt: createdAtIso,
+      updatedAt: new Date().toISOString(),
     }
   }
 
@@ -1674,12 +2127,17 @@ async function applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSe
       ? { ...(cfg?.pathMappings || {}), ...newPathMappings }
       : undefined
   const effectiveCfg = updatedPathMappings ? { ...cfg, pathMappings: updatedPathMappings } : cfg
-  const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg)
+  const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg, {
+    knownWorkspaces: null,
+    deletedWorkspaces: remoteDeleted,
+  })
   return {
     applied: true,
     warnings,
     unmappedWorkspaces,
     updatedPathMappings,
+    deletedWorkspaces: remoteDeleted,
+    knownWorkspaces: collectedAfter?.knownWorkspaces || {},
     pendingWorkspaceState: null,
     localHash: collectedAfter?.item?.sha256 || null,
     localMtimeMs: st?.mtimeMs || Date.now(),
@@ -2094,7 +2552,7 @@ export async function collectLocalItems(env, ctx, cfg = {}, options = {}) {
     await collectPluginsModule(env, ctx, cfg, items, warnings)
   }
   if (mods.workspaces !== false) {
-    await collectWorkspacesModule(env, ctx, cfg, items)
+    await collectWorkspacesModule(env, ctx, cfg, items, options?.baseline || null)
   }
   if (mods.sessions !== false) {
     await collectSessionsModule(env, ctx, cfg, items, warnings, options?.baseline || null)
@@ -2120,13 +2578,19 @@ export async function collectLocalItems(env, ctx, cfg = {}, options = {}) {
 
 export async function applyRemoteWrite(env, ctx, cfg, relPath, buffer, options = {}) {
   const norm = normalizeRelPath(relPath)
-  const { trashRoot = env.trashDir, mtimeMs, secretsPassphrase = '', deferSessionMembership = false } = options
+  const {
+    trashRoot = env.trashDir,
+    mtimeMs,
+    secretsPassphrase = '',
+    deferSessionMembership = false,
+    prevKnownWorkspaces = null,
+  } = options
 
   if (norm === 'meta/plugins.json') {
     return applyPluginsModule(env, ctx, cfg, buffer, { trashRoot })
   }
   if (norm === 'meta/workspaces.json') {
-    return applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSessionMembership })
+    return applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSessionMembership, prevKnownWorkspaces })
   }
   if (norm === 'meta/secrets.enc.json') {
     return applySecretsModule(env, cfg, buffer, { trashRoot, secretsPassphrase })

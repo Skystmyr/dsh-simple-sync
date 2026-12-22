@@ -10,7 +10,15 @@ import { promisify } from 'node:util'
 
 import { encodeSessionCwd, toPortablePath, fromPortablePath, autoMapWorkspacePath, detectEnvironment } from '../src/paths.js'
 import { encryptPayload, decryptPayload } from '../src/modules/crypto.js'
-import { isBackgroundSessionId, isBackgroundSessionRelPath, mergeWorkspacesPayloads, applyRemoteWrite } from '../src/modules/collector.js'
+import {
+  isBackgroundSessionId,
+  isBackgroundSessionRelPath,
+  collectWorkspacesPayload,
+  mergeWorkspacesPayloads,
+  applyRemoteWrite,
+  applyRemoteDelete,
+  backfillMissingProjCaches,
+} from '../src/modules/collector.js'
 import { createSyncManager } from '../src/manager.js'
 
 const execFileAsync = promisify(execFile)
@@ -816,6 +824,591 @@ test('e2e webdav: workspace structural merge preserves sessions/archives/unmappe
     assert.ok(aiWsA.sessionIds.includes('session-from-B2'))
   } finally {
     await davServer.stop()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---- Test 7: Session projection cache rebuild, live sidebar events, and backfill ----
+test('collector: applySessionWrite/Delete rebuilds & invalidates storageDomain projcache, emits live events, and backfills missing caches', async () => {
+  const tmp = await mkTempDir('ssync-projcache-')
+  try {
+    const dev = await setupFakeDevice(tmp, 'projA')
+    const env = detectEnvironment(dev.envOverrides)
+    const encWs = encodeSessionCwd(dev.wsDir)
+
+    const memCache = new Map()
+    const deletedKeys = []
+    const emittedEvents = []
+    let disposedCount = 0
+
+    const createdAt = 1766400000000
+    const updatedLastPromptAt = 1766450000000
+
+    // Seed an existing stale cache entry in memory AND on disk
+    const staleSid = 'session-continued-on-home'
+    memCache.set(staleSid, {
+      identity: { formatVersion: 4, createdAt, cwd: dev.wsDir, isSeeded: false, inheritedEventCount: 0 },
+      rows: {
+        sessionListMetadata: { ver: 1, seq: 2, val: { lastPromptAt: createdAt + 1000, blank: false } },
+      },
+    })
+    const staleDiskCache = path.join(dev.dshHome, 'storages', 'session_projcache', 'sessions', `${staleSid}.json`)
+    await fs.mkdir(path.dirname(staleDiskCache), { recursive: true })
+    await fs.writeFile(staleDiskCache, JSON.stringify({ version: 7, record: memCache.get(staleSid) }))
+
+    // Also create the old session file on disk so applySessionWrite sees existedBefore = true
+    const staleSessDir = path.join(dev.dshHome, 'sessions', encWs, staleSid)
+    await fs.mkdir(staleSessDir, { recursive: true })
+    await fs.writeFile(path.join(staleSessDir, 'session.v4.jsonl.zstd'), Buffer.from('old-version'))
+
+    // Create a second session on disk with NO projection cache (to test backfillMissingProjCaches)
+    const missingSid = 'session-missing-cache'
+    const missingSessDir = path.join(dev.dshHome, 'sessions', encWs, missingSid)
+    await fs.mkdir(missingSessDir, { recursive: true })
+    await fs.writeFile(path.join(missingSessDir, 'session.v4.jsonl.zstd'), Buffer.from('missing-cache-log'))
+
+    const fakeTable = {
+      get: (k) => memCache.get(k),
+      put: async (k, v) => { memCache.set(k, v) },
+      delete: async (k) => {
+        deletedKeys.push(k)
+        return memCache.delete(k)
+      },
+    }
+
+    const obsBySid = {
+      [staleSid]: {
+        header: { id: staleSid, version: 4, createdAt, cwd: dev.wsDir, isSeeded: false },
+        inheritedEventCount: 0,
+        projections: {
+          asOfSeq: 42,
+          values: {
+            sessionListMetadata: { lastPromptAt: updatedLastPromptAt, blank: false },
+            title: { title: '家里续聊的最新会话' },
+            internalOnly: { secret: 1 },
+          },
+        },
+        data: {
+          getStates: () => ({
+            meta: {
+              sessionListMetadata: { stateVersion: 1, seq: 42 },
+              title: { stateVersion: 1, seq: 10 },
+              ephemeralState: { seq: 42 }, // no stateVersion -> must be excluded from checkpoint rows
+            },
+            states: {
+              sessionListMetadata: { lastPromptAt: updatedLastPromptAt, blank: false },
+              title: { title: '家里续聊的最新会话' },
+              ephemeralState: { foo: 'bar' },
+            },
+          }),
+        },
+      },
+      [missingSid]: {
+        header: { id: missingSid, version: 4, createdAt: createdAt + 5000, cwd: dev.wsDir, isSeeded: false },
+        inheritedEventCount: 0,
+        projections: {
+          asOfSeq: 7,
+          values: {
+            sessionListMetadata: { lastPromptAt: updatedLastPromptAt + 9000, blank: false },
+          },
+        },
+        data: {
+          getStates: () => ({
+            meta: { sessionListMetadata: { stateVersion: 1, seq: 7 } },
+            states: { sessionListMetadata: { lastPromptAt: updatedLastPromptAt + 9000, blank: false } },
+          }),
+        },
+      },
+    }
+
+    const fakeCtx = {
+      get: (name) => {
+        if (name === 'storageDomain') {
+          return { get: (dom) => (dom === 'session_projcache' ? { table: (t) => (t === 'sessions' ? fakeTable : null) } : null) }
+        }
+        if (name === 'sessionQuery') {
+          return {
+            observeSession: async (sid, opts) => {
+              assert.equal(opts?.projectionMode, 'all')
+              const entry = obsBySid[sid]
+              if (!entry) throw new Error('not found')
+              return {
+                ...entry,
+                [Symbol.dispose]: () => { disposedCount++ },
+              }
+            },
+          }
+        }
+        if (name === 'sessionProjections') {
+          return { summaryKeys: () => new Set(['sessionListMetadata', 'title']) }
+        }
+        return null
+      },
+      emit: (event, ...args) => { emittedEvents.push({ event, args }) },
+    }
+
+    // 1) Overwrite existing session -> must invalidate old cache first, rebuild new cache, and emit live events
+    const relPath = `sessions/${encWs}/${staleSid}/session.v4.jsonl.zstd`
+    const writeRes = await applyRemoteWrite(env, fakeCtx, {}, relPath, Buffer.from('updated-from-home'), { trashRoot: null })
+    assert.equal(writeRes.applied, true)
+    assert.ok(deletedKeys.includes(staleSid), 'Must delete stale in-memory projcache before rebuilding')
+    assert.equal(disposedCount, 1, 'Must dispose SessionObservation after reading states')
+
+    const rebuilt = memCache.get(staleSid)
+    assert.ok(rebuilt, 'New checkpoint record must be written into storageDomain sessions table')
+    assert.equal(rebuilt.identity.formatVersion, 4)
+    assert.equal(rebuilt.identity.createdAt, createdAt)
+    assert.equal(rebuilt.rows.sessionListMetadata.val.lastPromptAt, updatedLastPromptAt)
+    assert.equal(rebuilt.rows.title.val.title, '家里续聊的最新会话')
+    assert.equal(rebuilt.rows.ephemeralState, undefined, 'States without stateVersion must not be persisted')
+
+    const addedEvt = emittedEvents.find((e) => e.event === 'api-session/added' && e.args[0]?.sessionId === staleSid)
+    const activityEvt = emittedEvents.find((e) => e.event === 'api-session/activity' && e.args[0] === staleSid)
+    assert.ok(addedEvt, 'Must emit api-session/added with refreshed summary')
+    assert.equal(addedEvt.args[0].updatedAt, updatedLastPromptAt)
+    assert.equal(addedEvt.args[0].projections?.values?.internalOnly, undefined, 'Must filter summary projections by summaryKeys()')
+    assert.ok(activityEvt, 'Must emit api-session/activity so sidebar re-sorts immediately')
+    assert.equal(activityEvt.args[1], updatedLastPromptAt)
+
+    // 2) Backfill missing projection caches on disk
+    const rebuiltCount = await backfillMissingProjCaches(env, fakeCtx, { excludeBackgroundSessions: true })
+    assert.equal(rebuiltCount, 1)
+    assert.equal(memCache.get(missingSid)?.rows?.sessionListMetadata?.val?.lastPromptAt, updatedLastPromptAt + 9000)
+
+    // 3) Delete session -> removes both memory + disk projcache and emits api-session/removed
+    const delRes = await applyRemoteDelete(env, fakeCtx, {}, relPath, { trashRoot: null })
+    assert.equal(delRes.deleted, true)
+    assert.equal(memCache.has(staleSid), false)
+    assert.ok(emittedEvents.some((e) => e.event === 'api-session/removed' && e.args[0] === staleSid))
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---- Test 8: Workspace auto-create, missing-drive guard, reverse attach, bidirectional delete & recreate ----
+test('e2e webdav: auto-create missing workspaces, preserve attach order, sync workspace deletions (keeping disk files) & recreate', async () => {
+  const tmp = await mkTempDir('ssync-ws-lifecycle-')
+  const davRoot = path.join(tmp, 'dav-root')
+  await fs.mkdir(davRoot, { recursive: true })
+  const davServer = createMockWebDavServer(davRoot)
+  const davUrl = await davServer.start()
+
+  try {
+    const devA = await setupFakeDevice(tmp, 'lifeA')
+    const devB = await setupFakeDevice(tmp, 'lifeB')
+
+    // New workspace folder that initially exists ONLY on Device A (same existing drive under tmp, NOT yet created on B)
+    const sharedNewWsDir = path.join(tmp, 'auto-created-workspace-proj')
+    await fs.mkdir(sharedNewWsDir, { recursive: true })
+    await fs.writeFile(path.join(sharedNewWsDir, 'keep-me.txt'), 'user-file-must-survive-delete')
+
+    // Workspace on a non-existent drive (must NOT be auto-created; must emit warning)
+    const missingDriveWs = 'Z:\\NoSuchDrive\\跳过测试'
+
+    const encWsA = encodeSessionCwd(devA.wsDir)
+    const encNewWs = encodeSessionCwd(sharedNewWsDir)
+
+    for (const [enc, sid] of [
+      [encWsA, 'session-newest'],
+      [encWsA, 'session-older'],
+      [encNewWs, 'session-in-new-ws'],
+    ]) {
+      const sdir = path.join(devA.dshHome, 'sessions', enc, sid)
+      await fs.mkdir(sdir, { recursive: true })
+      await fs.writeFile(path.join(sdir, 'session.v4.jsonl.zstd'), Buffer.from(`log-${sid}`))
+    }
+
+    const tCreated = '2026-12-22T10:00:00.000Z'
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-main', 'ws-new', 'ws-z'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-main': {
+              path: devA.wsDir,
+              title: 'AI构建',
+              sessionIds: ['session-newest', 'session-older'],
+              createdAt: tCreated,
+            },
+            'ws-new': {
+              path: sharedNewWsDir,
+              title: '新项目',
+              sessionIds: ['session-in-new-ws'],
+              createdAt: tCreated,
+            },
+            'ws-z': {
+              path: missingDriveWs,
+              title: '缺失盘符工作区',
+              sessionIds: [],
+              createdAt: tCreated,
+            },
+          },
+        },
+      }),
+    )
+
+    // Helper to create a realistic live workspaceRegistry mock whose attachSession prepends (like real DSH)
+    // and whose create() requires the directory to already exist on disk!
+    const createLiveWsCtx = (dshHome) => {
+      const liveWorkspaces = []
+      const deletedCalls = []
+      const wsJsonPath = path.join(dshHome, 'storages', 'workspace.json')
+
+      const persist = async () => {
+        const tables = {}
+        const ids = []
+        for (const lw of liveWorkspaces) {
+          ids.push(lw.id)
+          tables[lw.id] = {
+            path: lw.path,
+            title: lw.title,
+            sessionIds: [...lw.sessionIds],
+            createdAt: lw.createdAt,
+            updatedAt: lw.updatedAt,
+          }
+        }
+        await fs.writeFile(
+          wsJsonPath,
+          JSON.stringify({
+            unit: { name: 'workspace', version: 2 },
+            global: {
+              initialized: true,
+              defaultWorkspaceId: null,
+              workspaceIds: ids,
+              archivedSessionIds: [],
+              pinnedSessionIds: [],
+            },
+            tables: { workspaces: tables },
+          }),
+        )
+      }
+
+      const wsReg = {
+        list: () => liveWorkspaces,
+        create: async (dirPath, title) => {
+          assert.equal(fsSync.existsSync(dirPath), true, `Directory must exist before wsReg.create(${dirPath})`)
+          const nowIso = new Date().toISOString()
+          const lw = {
+            id: `ws-live-${liveWorkspaces.length + 1}`,
+            path: dirPath,
+            title: title || path.basename(dirPath),
+            sessionIds: [],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            setTitle: async (t) => {
+              lw.title = t
+              await persist()
+            },
+            attachSession: async (sid) => {
+              // Real DSH prepends to the front!
+              lw.sessionIds = [sid, ...lw.sessionIds.filter((x) => x !== sid)]
+              await persist()
+            },
+          }
+          liveWorkspaces.push(lw)
+          await persist()
+          return lw
+        },
+        delete: async (id) => {
+          const idx = liveWorkspaces.findIndex((w) => w.id === id)
+          if (idx < 0) return false
+          deletedCalls.push(liveWorkspaces[idx].path)
+          liveWorkspaces.splice(idx, 1)
+          await persist()
+          return true
+        },
+      }
+      return {
+        liveWorkspaces,
+        deletedCalls,
+        persist,
+        ctx: { get: (name) => (name === 'workspaceRegistry' ? wsReg : null) },
+      }
+    }
+
+    // Remove sharedNewWsDir temporarily? No — simulate B not having its own directory by mapping portable path to a brand new B-only path!
+    // Actually, put sharedNewWsDir inside devA's userHome so toPortablePath turns it into ${USER_HOME}/auto-created-workspace-proj,
+    // which expands on Device B to devB.userHome/auto-created-workspace-proj (which does NOT exist on B yet!)
+    const portableNewWsA = path.join(devA.userHome, 'auto-created-proj')
+    const portableNewWsB = path.join(devB.userHome, 'auto-created-proj')
+    await fs.mkdir(portableNewWsA, { recursive: true })
+    await fs.writeFile(path.join(portableNewWsA, 'a-file.txt'), 'hello')
+    const encPortableNewA = encodeSessionCwd(portableNewWsA)
+    const sNewDirA = path.join(devA.dshHome, 'sessions', encPortableNewA, 'session-in-portable-new')
+    await fs.mkdir(sNewDirA, { recursive: true })
+    await fs.writeFile(path.join(sNewDirA, 'session.v4.jsonl.zstd'), Buffer.from('log-portable-new'))
+
+    // Rewrite A's workspace.json to use portableNewWsA
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-main', 'ws-new', 'ws-z'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-main': {
+              path: devA.wsDir,
+              title: 'AI构建',
+              sessionIds: ['session-newest', 'session-older'],
+              createdAt: tCreated,
+            },
+            'ws-new': {
+              path: portableNewWsA,
+              title: '自动建目录项目',
+              sessionIds: ['session-in-portable-new'],
+              createdAt: tCreated,
+            },
+            'ws-z': {
+              path: missingDriveWs,
+              title: '缺失盘符工作区',
+              sessionIds: [],
+              createdAt: tCreated,
+            },
+          },
+        },
+      }),
+    )
+
+    const liveB = createLiveWsCtx(devB.dshHome)
+    const mgrA = createSyncManager({ envOverrides: devA.envOverrides, fallbackSecrets: new Map() })
+    const mgrB = createSyncManager({ ctx: liveB.ctx, envOverrides: devB.envOverrides, fallbackSecrets: new Map() })
+
+    const baseCfg = {
+      activeBackend: 'webdav',
+      webdav: { url: davUrl, remotePath: 'dsh-ws-life', username: 'testuser', concurrency: 2 },
+      modules: {
+        plugins: false,
+        sessions: true,
+        workspaces: true,
+        skills: false,
+        config: false,
+        pluginData: false,
+        attachments: false,
+        secrets: false,
+      },
+      autoCreateMissingWorkspaces: true,
+      syncWorkspaceDeletions: true,
+    }
+    await mgrA.saveConfig({ ...baseCfg, deviceName: 'HomePC' })
+    await mgrA.saveCredentials({ webdavPassword: 'testpass' })
+    await mgrB.saveConfig({ ...baseCfg, deviceName: 'WorkPC' })
+    await mgrB.saveCredentials({ webdavPassword: 'testpass' })
+
+    // Step 1: Device A pushes initial workspaces
+    const rA1 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA1.ok, true)
+
+    // Verify portableNewWsB does NOT exist before B syncs
+    assert.equal(fsSync.existsSync(portableNewWsB), false)
+
+    // Step 2: Device B syncs -> must auto-create portableNewWsB directory, register workspace, attach session, preserve order, and skip Z:
+    const rB1 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB1.ok, true)
+    assert.equal(fsSync.existsSync(portableNewWsB), true, 'Device B must auto-create missing workspace directory')
+    assert.ok(liveB.liveWorkspaces.some((w) => w.title === '自动建目录项目'), 'Device B must register auto-created workspace')
+    const newWsOnB = liveB.liveWorkspaces.find((w) => w.title === '自动建目录项目')
+    assert.ok(newWsOnB.sessionIds.includes('session-in-portable-new'), 'Auto-created workspace must attach its session')
+
+    const mainWsOnB = liveB.liveWorkspaces.find((w) => w.title === 'AI构建')
+    assert.deepEqual(
+      mainWsOnB.sessionIds,
+      ['session-newest', 'session-older'],
+      'Reverse attachSession loop must preserve original sessionIds order (not reverse it)',
+    )
+    assert.ok(
+      rB1.warnings.some((w) => w.includes('目标盘符 Z:\\')),
+      `Expected missing-drive warning for Z:, got: ${JSON.stringify(rB1.warnings)}`,
+    )
+
+    // Put a user file inside portableNewWsB to verify deletion keeps disk files intact!
+    const userFileOnB = path.join(portableNewWsB, 'local-doc.txt')
+    await fs.writeFile(userFileOnB, 'important-local-work')
+
+    // Step 3: Device A deletes ws-new from workspace.json and syncs -> tombstone must propagate to remote
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-main', 'ws-z'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-main': {
+              path: devA.wsDir,
+              title: 'AI构建',
+              sessionIds: ['session-newest', 'session-older'],
+              createdAt: tCreated,
+            },
+            'ws-z': {
+              path: missingDriveWs,
+              title: '缺失盘符工作区',
+              sessionIds: [],
+              createdAt: tCreated,
+            },
+          },
+        },
+      }),
+    )
+    const rA2 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA2.ok, true)
+
+    const remoteWsAfterDel = JSON.parse(
+      await fs.readFile(path.join(davRoot, 'dsh-ws-life', 'files', 'meta', 'workspaces.json'), 'utf8'),
+    )
+    assert.equal(
+      remoteWsAfterDel.workspaces.some((w) => w.title === '自动建目录项目'),
+      false,
+      'Deleted workspace must be removed from remote workspaces list',
+    )
+    assert.ok(
+      Object.keys(remoteWsAfterDel.deletedWorkspaces || {}).some((k) => k.includes('auto-created-proj')),
+      'Remote workspaces.json must carry deletion tombstone',
+    )
+
+    // Step 4: Device B syncs -> must remove workspace registration via wsReg.delete() while keeping disk files intact!
+    const rB2 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB2.ok, true)
+    assert.equal(
+      liveB.liveWorkspaces.some((w) => w.title === '自动建目录项目'),
+      false,
+      'Device B must delete workspace registration when remote tombstone arrives',
+    )
+    assert.equal(liveB.deletedCalls.length, 1)
+    assert.equal(fsSync.existsSync(userFileOnB), true, 'Deleting workspace must preserve local directory and files on disk!')
+
+    // Step 5: Device A re-creates ws-new with a newer createdAt -> tombstone clears and B restores it!
+    const recreatedAt = new Date(Date.now() + 5000).toISOString()
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-main', 'ws-new-2', 'ws-z'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-main': {
+              path: devA.wsDir,
+              title: 'AI构建',
+              sessionIds: ['session-newest', 'session-older'],
+              createdAt: tCreated,
+            },
+            'ws-new-2': {
+              path: portableNewWsA,
+              title: '自动建目录项目',
+              sessionIds: ['session-in-portable-new'],
+              createdAt: recreatedAt,
+            },
+            'ws-z': {
+              path: missingDriveWs,
+              title: '缺失盘符工作区',
+              sessionIds: [],
+              createdAt: tCreated,
+            },
+          },
+        },
+      }),
+    )
+    const rA3 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA3.ok, true)
+    const rB3 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB3.ok, true)
+    assert.ok(
+      liveB.liveWorkspaces.some((w) => w.title === '自动建目录项目'),
+      'Re-creating a previously deleted workspace must clear tombstone and restore it on Device B',
+    )
+  } finally {
+    await davServer.stop()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---- Test 9: First-run upgrade safety & tombstone merge edge cases ----
+test('collector: upgrade baseline without knownWorkspaces never emits false workspace deletions', async () => {
+  const tmp = await mkTempDir('ssync-ws-upgrade-')
+  try {
+    const dev = await setupFakeDevice(tmp, 'upg')
+    const env = detectEnvironment(dev.envOverrides)
+    await fs.writeFile(
+      path.join(dev.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: { initialized: true, workspaceIds: ['ws-1'], archivedSessionIds: [], pinnedSessionIds: [] },
+        tables: {
+          workspaces: {
+            'ws-1': { path: dev.wsDir, title: 'AI构建', sessionIds: [], createdAt: '2026-12-20T00:00:00.000Z' },
+          },
+        },
+      }),
+    )
+
+    // Legacy baseline has meta/workspaces.json entry WITHOUT knownWorkspaces
+    const legacyBaseline = {
+      schemaVersion: 1,
+      entries: {
+        'meta/workspaces.json': { localHash: 'old', remoteHash: 'old', syncedAt: Date.now() - 10000 },
+      },
+    }
+    const collected = await collectWorkspacesPayload(env, null, { syncWorkspaceDeletions: true }, { baseline: legacyBaseline })
+    assert.equal(Object.keys(collected.deletedWorkspaces || {}).length, 0, 'Legacy baseline must not emit any tombstones')
+
+    // Merging with remote containing an extra workspace must keep the remote workspace alive
+    const remotePayload = {
+      schemaVersion: 1,
+      workspaceIds: ['ws-1', 'ws-extra'],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      workspaces: [
+        ...collected.payload.workspaces,
+        { id: 'ws-extra', title: '扩大会', portablePath: 'E:/AI/公文输出/扩大会', sessionIds: ['s-1'], createdAtMs: 1766300000000 },
+      ],
+    }
+    const merged = mergeWorkspacesPayloads(collected.payload, remotePayload, {
+      reason: 'conflict',
+      env,
+      syncWorkspaceDeletions: true,
+    })
+    assert.ok(merged.workspaces.some((w) => w.title === '扩大会'), 'Remote workspace must survive upgrade merge')
+    assert.equal(merged.deletedWorkspaces, undefined)
+
+    // And when syncWorkspaceDeletions is disabled, tombstones are ignored during merge
+    const mergedNoDel = mergeWorkspacesPayloads(
+      collected.payload,
+      {
+        ...remotePayload,
+        deletedWorkspaces: {
+          'e:/ai/公文输出/扩大会': {
+            id: 'ws-extra',
+            portablePath: 'E:/AI/公文输出/扩大会',
+            title: '扩大会',
+            deletedAtMs: 1766500000000,
+            deletedBy: 'HomePC',
+          },
+        },
+      },
+      { reason: 'conflict', env, syncWorkspaceDeletions: false },
+    )
+    assert.ok(mergedNoDel.workspaces.some((w) => w.title === '扩大会'), 'syncWorkspaceDeletions=false must ignore tombstones')
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true })
   }
 })
