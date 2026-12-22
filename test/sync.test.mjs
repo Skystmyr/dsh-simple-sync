@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import fsSync from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
@@ -9,6 +10,7 @@ import { promisify } from 'node:util'
 
 import { encodeSessionCwd, toPortablePath, fromPortablePath, autoMapWorkspacePath, detectEnvironment } from '../src/paths.js'
 import { encryptPayload, decryptPayload } from '../src/modules/crypto.js'
+import { isBackgroundSessionId, isBackgroundSessionRelPath, mergeWorkspacesPayloads, applyRemoteWrite } from '../src/modules/collector.js'
 import { createSyncManager } from '../src/manager.js'
 
 const execFileAsync = promisify(execFile)
@@ -512,6 +514,308 @@ test('e2e git: bare repo init, incremental sync, zero conflict markers on concur
     assert.equal(resForcePull.ok, true)
     assert.equal(JSON.parse(await fs.readFile(pB, 'utf8')).v, 'forced-by-A')
   } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---- Test 5: Background session filter & plugin built-in/error handling ----
+test('collector: background session filter covers mnemon-run/task/review and plugins skip built-in host bundle', async () => {
+  assert.equal(isBackgroundSessionId('mnemon-run-v1-abc'), true)
+  assert.equal(isBackgroundSessionId('mnemon-task-v1-abc'), true)
+  assert.equal(isBackgroundSessionId('mnemon-review-v1-abc'), true)
+  assert.equal(isBackgroundSessionId('mnemon-review-owner-v1-abc'), true)
+  assert.equal(isBackgroundSessionId('session-mnemon-run-v1-abc'), true)
+  assert.equal(isBackgroundSessionId('session-12345678-abcd'), false)
+  assert.equal(isBackgroundSessionRelPath('sessions/ws~E~003A+AI/mnemon-run-v1-abc/session.v4.jsonl.zstd'), true)
+  assert.equal(isBackgroundSessionRelPath('sessions/ws~E~003A+AI/session-abc/session.v4.jsonl.zstd'), false)
+
+  const tmp = await mkTempDir('ssync-plugins-')
+  try {
+    const dev = await setupFakeDevice(tmp, 'plug')
+    const installCalls = []
+    const fakeCtx = {
+      get: (name) => {
+        if (name !== 'pluginManager') return null
+        return {
+          listBundles: async () => [{ name: '@deepseek-ai/dsh-base', installed: true, enabled: true }],
+          listPlugins: async () => [],
+          installBundle: async (spec) => {
+            installCalls.push(spec)
+            return { ok: false, error: { code: 'E404', message: 'package not found' } }
+          },
+          setBundleEnabled: async () => {},
+          setPluginEnabled: async () => {},
+        }
+      },
+    }
+    const payload = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-desktop-host', 'missing-community-pkg'],
+        dependencies: { 'missing-community-pkg': { spec: '1.0.0', isLocalLink: false } },
+        bundlesState: {},
+        pluginsState: {},
+      }),
+      'utf8',
+    )
+    const res = await applyRemoteWrite(
+      detectEnvironment(dev.envOverrides),
+      fakeCtx,
+      {},
+      'meta/plugins.json',
+      payload,
+      { trashRoot: null },
+    )
+    // Must NOT attempt to install @deepseek-ai/dsh-desktop-host
+    assert.deepEqual(installCalls, ['missing-community-pkg@1.0.0'])
+    assert.equal(res.warnings.length, 1)
+    assert.ok(res.warnings[0].includes('[E404] package not found'), `Expected formatted error, got: ${res.warnings[0]}`)
+    assert.ok(!res.warnings[0].includes('[object Object]'))
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---- Test 6: Workspace structural merge, unmapped preservation, two-phase membership & bg exclusion ----
+test('e2e webdav: workspace structural merge preserves sessions/archives/unmapped ws & two-phase attach/archive runs after session download', async () => {
+  const tmp = await mkTempDir('ssync-ws-merge-')
+  const davRoot = path.join(tmp, 'dav-root')
+  await fs.mkdir(davRoot, { recursive: true })
+  const davServer = createMockWebDavServer(davRoot)
+  const davUrl = await davServer.start()
+
+  try {
+    const devA = await setupFakeDevice(tmp, 'wsA')
+    const devB = await setupFakeDevice(tmp, 'wsB')
+    // Extra workspace that ONLY exists on Device A (unmapped on Device B)
+    const extraWsA = 'Z:\\OnlyOnDeviceA\\扩大会'
+
+    const encWsA = encodeSessionCwd(devA.wsDir)
+    const encWsB = encodeSessionCwd(devB.wsDir)
+    const encExtraA = encodeSessionCwd(extraWsA)
+
+    // Seed A with initial session + extra workspace + mnemon background session (which must be excluded by default)
+    for (const [enc, sid] of [
+      [encWsA, 'session-init-1'],
+      [encWsA, 'mnemon-run-v1-should-skip'],
+      [encExtraA, 'session-extra-1'],
+    ]) {
+      const sdir = path.join(devA.dshHome, 'sessions', enc, sid)
+      await fs.mkdir(sdir, { recursive: true })
+      await fs.writeFile(path.join(sdir, 'session.v4.jsonl.zstd'), Buffer.from(`data-${sid}`))
+    }
+
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-1', 'ws-extra'],
+          archivedSessionIds: ['mnemon-task-v1-arch-a1'],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-1': { path: devA.wsDir, title: 'AI构建', sessionIds: ['session-init-1'] },
+            'ws-extra': { path: extraWsA, title: '扩大会', sessionIds: ['session-extra-1'] },
+          },
+        },
+      }),
+    )
+
+    // Mock live workspaceRegistry on Device B to verify:
+    // 1) create(path, title) receives strings, NOT an object
+    // 2) attachSession & archiveSession run AFTER sessions/* files exist on disk
+    // 3) unarchiveSession is NEVER called for mnemon-* background sessions
+    const liveWorkspacesB = []
+    const liveArchivedB = new Set(['mnemon-task-v1-local-bg-never-unarchive'])
+    const unarchiveCallsB = []
+    const createArgsB = []
+    const wsJsonPathB = path.join(devB.dshHome, 'storages', 'workspace.json')
+
+    const persistLiveWsB = async () => {
+      const tables = {}
+      const ids = []
+      for (const lw of liveWorkspacesB) {
+        ids.push(lw.id)
+        tables[lw.id] = { path: lw.path, title: lw.title, sessionIds: [...lw.sessionIds] }
+      }
+      await fs.writeFile(
+        wsJsonPathB,
+        JSON.stringify({
+          unit: { name: 'workspace', version: 2 },
+          global: {
+            initialized: true,
+            defaultWorkspaceId: null,
+            workspaceIds: ids,
+            archivedSessionIds: [...liveArchivedB],
+            pinnedSessionIds: [],
+          },
+          tables: { workspaces: tables },
+        }),
+      )
+    }
+
+    const sessionExistsOnB = (sid) => {
+      try {
+        const root = path.join(devB.dshHome, 'sessions')
+        for (const d of fsSync.readdirSync(root)) {
+          if (fsSync.existsSync(path.join(root, d, sid, 'session.v4.jsonl.zstd'))) return true
+        }
+      } catch {}
+      return false
+    }
+
+    const fakeWsRegB = {
+      list: () => liveWorkspacesB,
+      create: async (dirPath, title) => {
+        assert.equal(typeof dirPath, 'string', 'workspaceRegistry.create must receive path string as 1st arg')
+        createArgsB.push([dirPath, title])
+        const lw = {
+          id: `ws-live-${liveWorkspacesB.length + 1}`,
+          path: dirPath,
+          title: title || path.basename(dirPath),
+          sessionIds: [],
+          setTitle: async (t) => {
+            lw.title = t
+            await persistLiveWsB()
+          },
+          attachSession: async (sid) => {
+            assert.equal(sessionExistsOnB(sid), true, `attachSession(${sid}) must run AFTER session file is downloaded to disk!`)
+            if (!lw.sessionIds.includes(sid)) lw.sessionIds.push(sid)
+            await persistLiveWsB()
+          },
+        }
+        liveWorkspacesB.push(lw)
+        await persistLiveWsB()
+        return lw
+      },
+      archiveSession: async (sid) => {
+        if (!sessionExistsOnB(sid)) {
+          throw new Error(`cannot archive session '${sid}': live sessions and session persistence hold no such session`)
+        }
+        liveArchivedB.add(sid)
+        await persistLiveWsB()
+      },
+      unarchiveSession: async (sid) => {
+        unarchiveCallsB.push(sid)
+        liveArchivedB.delete(sid)
+        await persistLiveWsB()
+      },
+      pinSession: async () => {},
+      unpinSession: async () => {},
+    }
+
+    const ctxB = { get: (name) => (name === 'workspaceRegistry' ? fakeWsRegB : null) }
+    const mgrA = createSyncManager({ envOverrides: devA.envOverrides })
+    const mgrB = createSyncManager({ ctx: ctxB, envOverrides: devB.envOverrides })
+
+    const sharedWebDav = {
+      preset: 'jianguoyun',
+      url: davUrl,
+      remotePath: 'dsh-ws-test',
+      username: 'testuser',
+      concurrency: 2,
+      proxy: { mode: 'direct', url: '' },
+    }
+    await mgrA.saveConfig({ activeBackend: 'webdav', deviceName: 'PC-A', webdav: sharedWebDav })
+    await mgrA.saveCredentials({ webdavPassword: 'testpass' })
+    await mgrB.saveConfig({
+      activeBackend: 'webdav',
+      deviceName: 'PC-B',
+      webdav: sharedWebDav,
+      pathMappings: { [devA.wsDir]: devB.wsDir },
+    })
+    await mgrB.saveCredentials({ webdavPassword: 'testpass' })
+
+    // 1. A pushes initial state
+    const rA1 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA1.ok, true)
+
+    // 2. B pulls initial state:
+    // - mnemon-run-v1-should-skip must NOT be downloaded
+    // - wsReg.create(devB.wsDir, 'AI构建') called with string args
+    // - session-init-1 downloaded BEFORE attachSession ran
+    // - mnemon-task-v1-local-bg-never-unarchive must NOT be unarchived
+    const rB1 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB1.ok, true)
+    assert.equal(createArgsB.length, 1)
+    assert.equal(createArgsB[0][0], devB.wsDir)
+    assert.equal(createArgsB[0][1], 'AI构建')
+    assert.deepEqual(liveWorkspacesB[0].sessionIds, ['session-init-1'])
+    assert.equal(unarchiveCallsB.length, 0, 'Must never unarchive background mnemon-* sessions')
+    assert.equal(
+      fsSync.existsSync(path.join(devB.dshHome, 'sessions', encWsB, 'mnemon-run-v1-should-skip')),
+      false,
+      'mnemon-run-v1-* must be excluded by default',
+    )
+
+    // 3. Immediate second sync on B must be a pure no-op even though 扩大会 was unmapped!
+    const rB2 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB2.ok, true)
+    assert.equal(rB2.stats.uploaded, 0, 'Unmapped workspace on remote must not trigger spurious re-upload')
+    assert.equal(rB2.stats.downloaded, 0)
+
+    // 4. Concurrent edits on BOTH A and B (B has NEWER workspace.json mtime, previously LWW wiped A!)
+    const sA2Dir = path.join(devA.dshHome, 'sessions', encWsA, 'session-from-A2')
+    await fs.mkdir(sA2Dir, { recursive: true })
+    await fs.writeFile(path.join(sA2Dir, 'session.v4.jsonl.zstd'), Buffer.from('data-from-A2'))
+    await fs.writeFile(
+      path.join(devA.dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-1', 'ws-extra'],
+          archivedSessionIds: ['mnemon-task-v1-arch-a1', 'session-arch-from-A'],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-1': { path: devA.wsDir, title: 'AI构建', sessionIds: ['session-init-1', 'session-from-A2'] },
+            'ws-extra': { path: extraWsA, title: '扩大会', sessionIds: ['session-extra-1'] },
+          },
+        },
+      }),
+    )
+    // Also add session-arch-from-A on A so it downloads to B and gets archived in phase 3
+    const sArchA = path.join(devA.dshHome, 'sessions', encWsA, 'session-arch-from-A')
+    await fs.mkdir(sArchA, { recursive: true })
+    await fs.writeFile(path.join(sArchA, 'session.v4.jsonl.zstd'), Buffer.from('data-arch-A'))
+    const rA2 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA2.ok, true)
+
+    // Now B ALSO adds session-from-B2 with a NEWER mtime on workspace.json!
+    const sB2Dir = path.join(devB.dshHome, 'sessions', encWsB, 'session-from-B2')
+    await fs.mkdir(sB2Dir, { recursive: true })
+    await fs.writeFile(path.join(sB2Dir, 'session.v4.jsonl.zstd'), Buffer.from('data-from-B2'))
+    liveWorkspacesB[0].sessionIds.push('session-from-B2')
+    await persistLiveWsB()
+    const futureSec = (Date.now() + 60000) / 1000
+    await fs.utimes(wsJsonPathB, futureSec, futureSec)
+
+    const rB3 = await mgrB.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rB3.ok, true)
+    assert.ok(liveWorkspacesB[0].sessionIds.includes('session-from-A2'), 'B must attach session-from-A2 into AI构建')
+    assert.ok(liveWorkspacesB[0].sessionIds.includes('session-from-B2'), 'B must keep session-from-B2 in AI构建')
+    assert.ok(liveArchivedB.has('session-arch-from-A'), 'B must archive session-arch-from-A after downloading it')
+
+    // Verify remote meta/workspaces.json STILL retains 扩大会 (never deleted by B!)
+    const remoteWsAfterB3 = JSON.parse(await fs.readFile(path.join(davRoot, 'dsh-ws-test', 'files', 'meta', 'workspaces.json'), 'utf8'))
+    const extraOnRemote = remoteWsAfterB3.workspaces.find((w) => w.title === '扩大会')
+    assert.ok(extraOnRemote, 'Unmapped workspace 扩大会 on remote must NEVER be deleted by B!')
+    assert.deepEqual(extraOnRemote.sessionIds, ['session-extra-1'])
+
+    // Now A syncs and must receive session-from-B2 grouped in AI构建!
+    const rA3 = await mgrA.runSync({ backend: 'webdav', mode: 'incremental' })
+    assert.equal(rA3.ok, true)
+    const wsFinalA = JSON.parse(await fs.readFile(path.join(devA.dshHome, 'storages', 'workspace.json'), 'utf8'))
+    const aiWsA = Object.values(wsFinalA.tables.workspaces).find((w) => w.title === 'AI构建')
+    assert.ok(aiWsA.sessionIds.includes('session-from-A2'))
+    assert.ok(aiWsA.sessionIds.includes('session-from-B2'))
+  } finally {
+    await davServer.stop()
     await fs.rm(tmp, { recursive: true, force: true })
   }
 })

@@ -99,6 +99,10 @@ export async function runSyncEngine({
   onCheckpoint,
   applyLocalWrite,
   applyLocalDelete,
+  shouldIgnorePath = null,
+  canMergePath = null,
+  mergeItem = null,
+  postSync = null,
   trashRoot,
 }) {
   const startedAt = Date.now()
@@ -260,6 +264,9 @@ export async function runSyncEngine({
     if (scanned % 50 === 0 || scanned === sortedKeys.length) {
       reportProgress('planning', scanned, sortedKeys.length, `正在比对差异 (${scanned}/${sortedKeys.length})…`)
     }
+    if (typeof shouldIgnorePath === 'function' && shouldIgnorePath(relPath)) {
+      continue
+    }
 
     const L = itemsMap.get(relPath) || null
     const B = baseEntries[relPath] || null
@@ -339,6 +346,7 @@ export async function runSyncEngine({
     const remoteChanged = Boolean(remoteAlive && (!B || remoteHash !== baseRemoteHash))
 
     if (L && remoteAlive) {
+      const mergeable = typeof canMergePath === 'function' && typeof mergeItem === 'function' && canMergePath(relPath)
       if (remoteHash && localHash === remoteHash) {
         // Both sides identical — keep baseline fresh
         nextBaseline.entries[relPath] = {
@@ -351,10 +359,28 @@ export async function runSyncEngine({
           remoteEtag: R.etag || '',
           syncedAt: Date.now(),
         }
+      } else if (B && !localChanged && !remoteChanged) {
+        // Neither side changed since last sync (e.g., local skipped unmapped workspaces)
+        nextBaseline.entries[relPath] = {
+          ...B,
+          syncedAt: Date.now(),
+        }
       } else if (B && localChanged && !remoteChanged) {
-        plan.push({ type: 'upload', relPath, reason: 'local-modified', conflict: false })
+        if (mergeable) {
+          plan.push({ type: 'merge', relPath, reason: 'local-modified', conflict: false })
+        } else {
+          plan.push({ type: 'upload', relPath, reason: 'local-modified', conflict: false })
+        }
       } else if (B && !localChanged && remoteChanged) {
         plan.push({ type: 'download', relPath, reason: 'remote-modified', conflict: false })
+      } else if (mergeable) {
+        // Both changed or no prior baseline -> structural merge instead of destructive LWW overwrite
+        plan.push({
+          type: 'merge',
+          relPath,
+          reason: B ? 'conflict-merge' : 'both-new-merge',
+          conflict: true,
+        })
       } else {
         // Both changed or no prior baseline -> calibrated LWW
         const localTs = calibrateLocalMtime(L.mtimeMs)
@@ -488,7 +514,10 @@ export async function runSyncEngine({
     for (const a of plan) {
       if (a.type === 'upload') stats.uploaded++
       else if (a.type === 'download') stats.downloaded++
-      else if (a.type === 'delete-remote') stats.deletedRemote++
+      else if (a.type === 'merge') {
+        stats.uploaded++
+        if (a.conflict) stats.downloaded++
+      } else if (a.type === 'delete-remote') stats.deletedRemote++
       else if (a.type === 'delete-local') stats.deletedLocal++
       if (a.conflict) stats.conflictsResolved++
     }
@@ -605,7 +634,7 @@ export async function runSyncEngine({
           const localMtimeMs = Math.round(applyRes?.localMtimeMs ?? R?.mtimeMs ?? Date.now())
           const localSize = applyRes?.localSize ?? buf.length
           nextBaseline.entries[relPath] = {
-            localHash: downloadedHash,
+            localHash: applyRes?.localHash || downloadedHash,
             localSize,
             localMtimeMs,
             remoteHash: R?.sha256 || downloadedHash,
@@ -617,6 +646,83 @@ export async function runSyncEngine({
           stats.downloaded++
           if (action.conflict) stats.conflictsResolved++
           actions.push({ ...action, status: 'done', size: buf.length })
+        }
+      } else if (type === 'merge') {
+        const localItem = itemsMap.get(relPath)
+        const localBuf = localItem ? (cachedBuffers.get(relPath) || (await localItem.readBuffer())) : null
+        cachedBuffers.delete(relPath)
+        const R = remoteFiles[relPath]
+        const remoteBuf = R && !R.deleted ? await adapter.getFile(relPath) : null
+        const mergeRes = await mergeItem(relPath, {
+          localBuffer: localBuf,
+          remoteBuffer: remoteBuf,
+          localMtimeMs: localItem?.mtimeMs || 0,
+          remoteMtimeMs: R?.mtimeMs || 0,
+          reason: action.reason,
+          trashRoot,
+        })
+        const mergedBuf = mergeRes?.mergedBuffer
+        if (!mergedBuf) {
+          stats.skipped++
+          actions.push({ ...action, status: 'skipped' })
+        } else {
+          const mergedHash = sha256Buffer(mergedBuf)
+          const remoteHash = R?.sha256 || (remoteBuf ? sha256Buffer(remoteBuf) : null)
+          const localHashBefore = localBuf ? (computedLocalHashes.get(relPath) || sha256Buffer(localBuf)) : null
+
+          let applyRes = null
+          if (mergeRes.applyLocal !== false && (!localHashBefore || mergedHash !== localHashBefore)) {
+            applyRes = await applyLocalWrite(relPath, mergedBuf, {
+              mtimeMs: Math.max(Number(localItem?.mtimeMs) || 0, Number(R?.mtimeMs) || 0) || Date.now(),
+              sha256: mergedHash,
+              size: mergedBuf.length,
+              trashRoot,
+            })
+          }
+
+          let remoteMtimeMs = R?.mtimeMs || Math.round(calibratedNow())
+          let etag = R?.etag || ''
+          let didUpload = false
+          if (mergeRes.uploadRemote !== false && (!remoteHash || mergedHash !== remoteHash)) {
+            const putRes = await adapter.putFile(relPath, mergedBuf)
+            remoteMtimeMs = Math.round(
+              Math.max(
+                calibrateLocalMtime(localItem?.mtimeMs || 0),
+                Number(R?.mtimeMs) || 0,
+                Number(putRes?.remoteMtimeMs) || 0,
+              ) || calibratedNow(),
+            )
+            etag = putRes?.etag || ''
+            nextManifestFiles[relPath] = {
+              sha256: mergedHash,
+              size: mergedBuf.length,
+              mtimeMs: remoteMtimeMs,
+              etag,
+              deleted: false,
+              deletedAtMs: null,
+              updatedBy: deviceName,
+            }
+            manifestNeedsSync = true
+            didUpload = true
+          }
+
+          const effectiveLocalHash = applyRes?.localHash || (applyRes ? mergedHash : localHashBefore || mergedHash)
+          const localMtimeMs = Math.round(applyRes?.localMtimeMs ?? localItem?.mtimeMs ?? remoteMtimeMs)
+          const localSize = applyRes?.localSize ?? localItem?.size ?? mergedBuf.length
+          nextBaseline.entries[relPath] = {
+            localHash: effectiveLocalHash,
+            localSize,
+            localMtimeMs,
+            remoteHash: mergedHash,
+            remoteSize: mergedBuf.length,
+            remoteMtimeMs,
+            remoteEtag: etag,
+            syncedAt: Date.now(),
+          }
+          if (didUpload) stats.uploaded++
+          if (applyRes && !applyRes.skipped) stats.downloaded++
+          if (action.conflict) stats.conflictsResolved++
+          actions.push({ ...action, status: 'done', size: mergedBuf.length })
         }
       } else if (type === 'delete-remote') {
         await adapter.deleteFile(relPath)
@@ -711,6 +817,22 @@ export async function runSyncEngine({
       }
     })
     await Promise.all(workers)
+  }
+
+  if (!aborted && !rateLimited && typeof postSync === 'function') {
+    try {
+      const postRes = await postSync({ actions, nextBaseline, nextManifestFiles })
+      if (postRes?.warnings?.length) warnings.push(...postRes.warnings)
+      if (postRes?.baselineUpdates && typeof postRes.baselineUpdates === 'object') {
+        for (const [k, patch] of Object.entries(postRes.baselineUpdates)) {
+          if (nextBaseline.entries[k] && patch && typeof patch === 'object') {
+            nextBaseline.entries[k] = { ...nextBaseline.entries[k], ...patch, syncedAt: Date.now() }
+          }
+        }
+      }
+    } catch (err) {
+      warnings.push(`同步后置收尾失败: ${err?.message || String(err)}`)
+    }
   }
 
   await scheduleCheckpoint(true)

@@ -22,6 +22,9 @@ import {
   applyRemoteDelete,
   inspectLocalModules,
   discoverPluginData,
+  isBackgroundSessionRelPath,
+  mergeWorkspacesPayloads,
+  finalizeWorkspacesSync,
 } from './modules/collector.js'
 
 const CRED_KEY_WEBDAV = 'simple-sync/webdav'
@@ -66,7 +69,7 @@ export function createDefaultConfig() {
       attachments: false,
       secrets: false,
     },
-    excludeBackgroundSessions: false,
+    excludeBackgroundSessions: true,
     attachmentMaxSizeMB: 25,
     pluginDataSelections: {
       mnemon: true,
@@ -345,6 +348,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       progress = { ...progress, phase: 'scanning', message: '正在扫描本地数据模块…' }
       const { items: localItems, warnings: collectWarnings } = await collectLocalItems(env, ctx, cfg, {
         secretsPassphrase,
+        baseline,
       })
 
       if (signal.aborted) {
@@ -372,6 +376,11 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       }
 
       const applyWarnings = []
+      let pendingWorkspaceState = null
+      let workspaceAppliedInRun = false
+      const downloadedSessions = []
+      let effectiveCfg = cfg
+
       const engineResult = await runSyncEngine({
         adapter,
         localItems,
@@ -385,6 +394,47 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           deviceId: cfg.deviceId,
           bypassCircuitBreaker,
           concurrency: adapter.recommendedConcurrency || 2,
+        },
+        shouldIgnorePath: cfg.excludeBackgroundSessions === true ? isBackgroundSessionRelPath : null,
+        canMergePath: (relPath) => relPath === 'meta/workspaces.json',
+        mergeItem: async (relPath, { localBuffer, remoteBuffer, localMtimeMs, remoteMtimeMs, reason }) => {
+          if (relPath !== 'meta/workspaces.json') return null
+          const localObj = localBuffer ? JSON.parse(localBuffer.toString('utf8')) : null
+          const remoteObj = remoteBuffer ? JSON.parse(remoteBuffer.toString('utf8')) : null
+          const merged = mergeWorkspacesPayloads(localObj, remoteObj, {
+            reason,
+            localMtimeMs,
+            remoteMtimeMs,
+            env,
+            pathMappings: effectiveCfg?.pathMappings || {},
+          })
+          if (!merged) return null
+          const mergedBuffer = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8')
+          // On local-modified (remote unchanged), only re-apply locally if merged actually added
+          // sessions into an existing local workspace; otherwise we only preserved unmapped remote
+          // workspaces for the upload and don't need to rewrite local workspace.json.
+          let shouldApplyLocal = true
+          if (reason === 'local-modified' && localObj) {
+            const localWsByPath = new Map()
+            for (const lw of Array.isArray(localObj.workspaces) ? localObj.workspaces : []) {
+              const k = String(lw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+              localWsByPath.set(k, new Set(Array.isArray(lw.sessionIds) ? lw.sessionIds : []))
+            }
+            shouldApplyLocal = false
+            for (const mw of Array.isArray(merged.workspaces) ? merged.workspaces : []) {
+              const k = String(mw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+              const lSet = localWsByPath.get(k)
+              if (lSet && (Array.isArray(mw.sessionIds) ? mw.sessionIds : []).some((sid) => !lSet.has(sid))) {
+                shouldApplyLocal = true
+                break
+              }
+            }
+          }
+          return {
+            mergedBuffer,
+            applyLocal: shouldApplyLocal,
+            uploadRemote: true,
+          }
         },
         onProgress: (p) => {
           progress = {
@@ -402,23 +452,56 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           }
         },
         applyLocalWrite: async (relPath, buffer, meta) => {
-          const res = await applyRemoteWrite(env, ctx, cfg, relPath, buffer, {
+          const res = await applyRemoteWrite(env, ctx, effectiveCfg, relPath, buffer, {
             trashRoot: env.trashDir,
             mtimeMs: meta?.mtimeMs,
             secretsPassphrase,
+            deferSessionMembership: true,
           })
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
           if (res?.updatedPathMappings) {
             await saveConfig({ pathMappings: res.updatedPathMappings })
+            effectiveCfg = { ...effectiveCfg, pathMappings: res.updatedPathMappings }
+          }
+          if (relPath === 'meta/workspaces.json') {
+            workspaceAppliedInRun = true
+            if (res?.pendingWorkspaceState) {
+              pendingWorkspaceState = res.pendingWorkspaceState
+            }
+          }
+          if (relPath.startsWith('sessions/') && res?.applied && res?.sessionId) {
+            downloadedSessions.push({
+              sessionId: res.sessionId,
+              localEncodedWs: res.localEncodedWs,
+            })
           }
           return res
         },
         applyLocalDelete: async (relPath) => {
-          const res = await applyRemoteDelete(env, ctx, cfg, relPath, {
+          const res = await applyRemoteDelete(env, ctx, effectiveCfg, relPath, {
             trashRoot: env.trashDir,
           })
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
           return res
+        },
+        postSync: async () => {
+          if (!pendingWorkspaceState && downloadedSessions.length === 0) return null
+          const postRes = await finalizeWorkspacesSync(env, ctx, effectiveCfg, {
+            pendingWorkspaceState,
+            downloadedSessions,
+          })
+          const baselineUpdates = {}
+          if (workspaceAppliedInRun && postRes?.localHash) {
+            baselineUpdates['meta/workspaces.json'] = {
+              localHash: postRes.localHash,
+              ...(postRes.localSize != null ? { localSize: postRes.localSize } : {}),
+              ...(postRes.localMtimeMs != null ? { localMtimeMs: Math.round(postRes.localMtimeMs) } : {}),
+            }
+          }
+          return {
+            warnings: postRes?.warnings || [],
+            baselineUpdates,
+          }
         },
       })
 
