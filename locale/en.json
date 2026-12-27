@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Simple sync",
-    "description": "Lightweight incremental sync and backup for plugins, full session history, workspaces, skills, settings, and plugin data via Jianguoyun WebDAV and GitHub Git.",
+    "description": "Lightweight incremental sync and backup (full DSH 0.3 & 0.4 compatibility) for plugins, full session history, multi-directory workspaces, scheduled tasks, skills, settings, and plugin data via Jianguoyun WebDAV and GitHub Git.",
     "detail": "docs/DETAIL.md"
   }
 }

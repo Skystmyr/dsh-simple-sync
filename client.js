@@ -1,5 +1,5 @@
 // dsh-simple-sync — Browser client UI for Simple Sync (Jianguoyun WebDAV & GitHub Git)
-// Strictly follows DSH 0.3.0-rc.4 Client plugin specification:
+// Strictly follows DSH 0.3.0-rc.4 & 0.4.0-rc.1 Client plugin specification:
 // - Uses window.__ModuleLoader__.load({ id: 'dsh-simple-sync', factory(require) { ... } })
 // - Reuses host React / ReactDOM only; never requires any @deepseek-ai/* internal UI package
 // - Styles use unique .ssync-* prefix and --dsw-alias-* theme tokens for seamless light/dark support
@@ -89,6 +89,7 @@ window.__ModuleLoader__.load({
       'hero.noErrors': '无错误',
       'hero.hasErrors': '{count} 项异常',
       'hero.device': '本机：{name}',
+      'runtime.compatBadge': 'DSH {ver} 兼容 · 会话后端: {backend} · 计时器: {timer}',
 
       'progress.preparing': '准备中',
       'progress.scanning': '扫描本地',
@@ -190,6 +191,7 @@ window.__ModuleLoader__.load({
       'content.pluginsStat': '{count} 个插件',
       'content.sessionsStat': '{count} 个会话 · {size}',
       'content.workspacesStat': '{count} 个工作区',
+      'content.schedulesStat': '{count} 个任务',
       'content.configStat': '{count} 项配置',
       'content.secretsExists': '已存在 · {size}',
       'content.secretsMissing': '本地未找到',
@@ -203,6 +205,10 @@ window.__ModuleLoader__.load({
       'content.mod.workspacesDesc': '同步工作区记录并在跨机恢复时结合路径映射自动还原',
       'content.autoCreateWorkspaces': '自动在本地创建缺失的工作区目录并注册（目标盘符不存在时跳过并提示）',
       'content.syncWorkspaceDeletions': '同步工作区删除状态（仅移除 DSH 侧边栏记录，保留本地文件夹与文件）',
+      'content.syncMultiDirEnvironments': '同步多目录工作区环境（DSH 0.4，附加目录采用严格路径映射以保障安全）',
+      'content.mod.schedules': '定时任务（Schedule）',
+      'content.mod.schedulesDesc': '同步定时任务并自动重映射跨设备工作区 ID（支持 DSH 0.4 v3 格式）',
+      'content.allowMultiDeviceSchedules': '允许多设备同时执行同步过来的定时任务（默认关闭，跨机导入时自动暂停防重复触发）',
       'content.mod.skills': '技能（Skills）',
       'content.mod.skillsDesc': '同步个人与全局自定义技能目录',
       'content.mod.config': '核心配置',
@@ -341,6 +347,7 @@ window.__ModuleLoader__.load({
       'hero.noErrors': 'No errors',
       'hero.hasErrors': '{count} issue(s)',
       'hero.device': 'Device: {name}',
+      'runtime.compatBadge': 'DSH {ver} compat · Sessions: {backend} · Timer: {timer}',
 
       'progress.preparing': 'Preparing',
       'progress.scanning': 'Scanning local',
@@ -442,6 +449,7 @@ window.__ModuleLoader__.load({
       'content.pluginsStat': '{count} plugin(s)',
       'content.sessionsStat': '{count} session(s) · {size}',
       'content.workspacesStat': '{count} workspace(s)',
+      'content.schedulesStat': '{count} task(s)',
       'content.configStat': '{count} item(s)',
       'content.secretsExists': 'Present · {size}',
       'content.secretsMissing': 'Not found locally',
@@ -455,6 +463,10 @@ window.__ModuleLoader__.load({
       'content.mod.workspacesDesc': 'Sync workspace list and resolve cross-machine folders via path mappings',
       'content.autoCreateWorkspaces': 'Auto-create missing local workspace directories and register them (skips if drive is missing)',
       'content.syncWorkspaceDeletions': 'Sync workspace deletions across devices (removes DSH registration only, keeps local files)',
+      'content.syncMultiDirEnvironments': 'Sync multi-directory workspace environments (DSH 0.4; extra folders use strict path mapping)',
+      'content.mod.schedules': 'Scheduled Tasks',
+      'content.mod.schedulesDesc': 'Sync scheduled tasks with cross-device workspace ID remapping (supports DSH 0.4 v3)',
+      'content.allowMultiDeviceSchedules': 'Allow synced schedules to run on multiple devices simultaneously (off by default; imported tasks are paused)',
       'content.mod.skills': 'Skills',
       'content.mod.skillsDesc': 'Sync custom local and global skill directories',
       'content.mod.config': 'Core Configuration',
@@ -1753,6 +1765,7 @@ window.__ModuleLoader__.load({
       const creds = state?.credentialsStatus || {}
       const sysProxy = state?.systemProxy || {}
       const modulesInfo = state?.modulesInfo || {}
+      const runtimeCompat = state?.runtimeCompat || null
       const discoveredItems = normalizeDiscoveredPluginData(state?.discoveredPluginData)
       const history = Array.isArray(state?.history) ? state.history.slice(0, 20) : []
       const lastResult = state?.lastResult || history[0] || null
@@ -1781,6 +1794,15 @@ window.__ModuleLoader__.load({
               h('span', { className: 'ssync-badge ssync-badgeNeutral' }, t('hero.device', { name: cfg.deviceName || '—' })),
               !activeCredReady
                 ? h('span', { className: 'ssync-badge ssync-badgeWarn' }, t('backend.credMissing'))
+                : null,
+              runtimeCompat && runtimeCompat.dshCompatVersion
+                ? h('span', {
+                    className: `ssync-badge ${runtimeCompat.sessionBackend === 'sqlite' ? 'ssync-badgeWarn' : 'ssync-badgeNeutral'}`,
+                  }, t('runtime.compatBadge', {
+                    ver: runtimeCompat.dshCompatVersion,
+                    backend: runtimeCompat.sessionBackend || 'unknown',
+                    timer: runtimeCompat.timerKey || 'none',
+                  }))
                 : null,
             ),
             h('div', { className: 'ssync-heroMeta' },
@@ -2381,6 +2403,8 @@ window.__ModuleLoader__.load({
           text = t('content.sessionsStat', { count: Number(raw.count) || 0, size: formatBytes(st.bytes) })
         } else if (modKey === 'workspaces' && raw.count !== undefined) {
           text = t('content.workspacesStat', { count: Number(raw.count) || 0 })
+        } else if (modKey === 'schedules' && raw.count !== undefined) {
+          text = t('content.schedulesStat', { count: Number(raw.count) || 0 })
         } else if (modKey === 'config' && raw.rowCount !== undefined) {
           text = t('content.configStat', { count: Number(raw.rowCount) || 0 })
         } else if (modKey === 'secrets' && raw.exists !== undefined) {
@@ -2400,6 +2424,7 @@ window.__ModuleLoader__.load({
         { key: 'skills', title: t('content.mod.skills'), desc: t('content.mod.skillsDesc') },
         { key: 'config', title: t('content.mod.config'), desc: t('content.mod.configDesc') },
         { key: 'pluginData', title: t('content.mod.pluginData'), desc: t('content.mod.pluginDataDesc') },
+        { key: 'schedules', title: t('content.mod.schedules'), desc: t('content.mod.schedulesDesc') },
         { key: 'attachments', title: t('content.mod.attachments'), desc: t('content.mod.attachmentsDesc') },
         { key: 'secrets', title: t('content.mod.secrets'), desc: t('content.mod.secretsDesc') },
       ]
@@ -2426,7 +2451,9 @@ window.__ModuleLoader__.load({
 
         h('div', { className: 'ssync-modList' },
           modRows.map((row) => {
-            const enabled = Boolean(cfg.modules?.[row.key])
+            const enabled = row.key === 'schedules'
+              ? cfg.modules?.schedules === true
+              : Boolean(cfg.modules?.[row.key])
             return h('div', { key: row.key, className: 'ssync-modItem' },
               h('div', { className: 'ssync-modMain' },
                 h('div', { className: 'ssync-modText' },
@@ -2460,7 +2487,7 @@ window.__ModuleLoader__.load({
                   )
                 : null,
 
-              // Sub-option: workspaces -> autoCreateMissingWorkspaces & syncWorkspaceDeletions
+              // Sub-option: workspaces -> autoCreateMissingWorkspaces, syncWorkspaceDeletions & syncMultiDirEnvironments
               row.key === 'workspaces' && enabled
                 ? h('div', { className: 'ssync-modSub', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
                     h('label', { className: 'ssync-checkLabel' },
@@ -2478,6 +2505,30 @@ window.__ModuleLoader__.load({
                         onChange: (e) => updateDraft((d) => { d.syncWorkspaceDeletions = e.target.checked }),
                       }),
                       h('span', null, t('content.syncWorkspaceDeletions')),
+                    ),
+                    h('label', { className: 'ssync-checkLabel' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: cfg.syncMultiDirEnvironments !== false,
+                        onChange: (e) => updateDraft((d) => { d.syncMultiDirEnvironments = e.target.checked }),
+                      }),
+                      h('span', null, t('content.syncMultiDirEnvironments')),
+                    ),
+                  )
+                : null,
+
+              // Sub-option: schedules -> allowMultiDeviceExecution
+              row.key === 'schedules' && enabled
+                ? h('div', { className: 'ssync-modSub' },
+                    h('label', { className: 'ssync-checkLabel' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: cfg.schedules?.allowMultiDeviceExecution === true,
+                        onChange: (e) => updateDraft((d) => {
+                          d.schedules = { ...(d.schedules || {}), allowMultiDeviceExecution: e.target.checked }
+                        }),
+                      }),
+                      h('span', null, t('content.allowMultiDeviceSchedules')),
                     ),
                   )
                 : null,

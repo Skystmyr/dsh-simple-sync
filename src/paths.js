@@ -312,12 +312,24 @@ export function fromPortablePath(portablePath, env = {}, pathMappings = {}) {
 
 /**
  * Automatically map a portable workspace path onto the local machine without throwing.
- * Returns { localPath, status: 'mapped' | 'matched' | 'auto-mapped' | 'unmapped' }.
+ * Returns { localPath, status: 'mapped' | 'matched' | 'auto-mapped' | 'ambiguous' | 'unmapped', reason?, candidates? }.
  */
-export function autoMapWorkspacePath(portablePath, title = '', env = {}, existingWorkspaces = [], pathMappings = {}) {
+export function autoMapWorkspacePath(
+  portablePath,
+  title = '',
+  env = {},
+  existingWorkspaces = [],
+  pathMappings = {},
+  options = {},
+) {
   try {
     const rawPortable = String(portablePath || '').trim()
     const normPortable = stripTrailingSlashes(rawPortable)
+    const opts = options && typeof options === 'object' ? options : {}
+    const strict = opts.strict === true
+    const allowBasenameGuess = opts.allowBasenameGuess !== undefined ? Boolean(opts.allowBasenameGuess) : !strict
+    const allowTitleGuess = opts.allowTitleGuess !== undefined ? Boolean(opts.allowTitleGuess) : !strict
+    const allowDriveProbe = opts.allowDriveProbe !== undefined ? Boolean(opts.allowDriveProbe) : !strict
 
     // 1) Explicit user mapping exists and points to an existing local directory
     if (pathMappings && typeof pathMappings === 'object') {
@@ -336,74 +348,130 @@ export function autoMapWorkspacePath(portablePath, title = '', env = {}, existin
       return { localPath: expandedPath, status: 'matched' }
     }
 
+    // Helper: deduplicate matched workspace paths by normalized local path
+    const collectDistinctPaths = (matches) => {
+      const seenKeys = new Set()
+      const distinct = []
+      for (const ws of matches) {
+        const adapted = adaptPlatformSep(ws.path, env)
+        const key = isWinPlatform(env) ? adapted.toLowerCase() : adapted
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key)
+          distinct.push(adapted)
+        }
+      }
+      return distinct
+    }
+
     // 3) Match against existingWorkspaces by folder basename (case-insensitive) or title
     const targetBase = pathBasenameAny(expandedPath || rawPortable).toLowerCase()
     const targetTitle = String(title || '').trim().toLowerCase()
     const wsList = Array.isArray(existingWorkspaces) ? existingWorkspaces : []
 
-    if (targetBase) {
-      // Prefer an existing workspace whose folder exists on disk
+    if (allowBasenameGuess && targetBase) {
       const baseMatches = wsList.filter((ws) => {
         if (!ws || typeof ws.path !== 'string' || !ws.path.trim()) return false
         return pathBasenameAny(ws.path).toLowerCase() === targetBase
       })
-      const existingBaseMatch = baseMatches.find((ws) => dirExistsSync(ws.path)) || baseMatches[0]
-      if (existingBaseMatch) {
-        return { localPath: adaptPlatformSep(existingBaseMatch.path, env), status: 'auto-mapped' }
+      const distinctPaths = collectDistinctPaths(baseMatches)
+      const distinctExistingPaths = distinctPaths.filter((p) => dirExistsSync(p))
+      if (distinctExistingPaths.length > 1) {
+        return {
+          localPath: expandedPath || rawPortable,
+          status: 'ambiguous',
+          reason: 'multiple-basename-matches',
+          candidates: distinctExistingPaths,
+        }
+      }
+      if (distinctExistingPaths.length === 1) {
+        return { localPath: distinctExistingPaths[0], status: 'auto-mapped' }
+      }
+      if (distinctPaths.length > 1) {
+        return {
+          localPath: expandedPath || rawPortable,
+          status: 'ambiguous',
+          reason: 'multiple-basename-matches',
+          candidates: distinctPaths,
+        }
+      }
+      if (distinctPaths.length === 1) {
+        return { localPath: distinctPaths[0], status: 'auto-mapped' }
       }
     }
 
-    if (targetTitle) {
+    if (allowTitleGuess && targetTitle) {
       const titleMatches = wsList.filter((ws) => {
         if (!ws || typeof ws.path !== 'string' || !ws.path.trim()) return false
         return String(ws.title || '').trim().toLowerCase() === targetTitle
       })
-      const existingTitleMatch = titleMatches.find((ws) => dirExistsSync(ws.path)) || titleMatches[0]
-      if (existingTitleMatch) {
-        return { localPath: adaptPlatformSep(existingTitleMatch.path, env), status: 'auto-mapped' }
+      const distinctPaths = collectDistinctPaths(titleMatches)
+      const distinctExistingPaths = distinctPaths.filter((p) => dirExistsSync(p))
+      if (distinctExistingPaths.length > 1) {
+        return {
+          localPath: expandedPath || rawPortable,
+          status: 'ambiguous',
+          reason: 'multiple-title-matches',
+          candidates: distinctExistingPaths,
+        }
+      }
+      if (distinctExistingPaths.length === 1) {
+        return { localPath: distinctExistingPaths[0], status: 'auto-mapped' }
+      }
+      if (distinctPaths.length > 1) {
+        return {
+          localPath: expandedPath || rawPortable,
+          status: 'ambiguous',
+          reason: 'multiple-title-matches',
+          candidates: distinctPaths,
+        }
+      }
+      if (distinctPaths.length === 1) {
+        return { localPath: distinctPaths[0], status: 'auto-mapped' }
       }
     }
 
     // 4) Probe relative-to-drive path across common Windows drives and userHome
-    const relCandidates = []
-    const winDriveMatch = /^[A-Za-z]:\/(.*)$/.exec(normPortable)
-    if (winDriveMatch && winDriveMatch[1]) {
-      relCandidates.push(winDriveMatch[1])
-    } else if (normPortable.startsWith('/') && normPortable.length > 1) {
-      relCandidates.push(normPortable.slice(1))
-    }
-    if (targetBase && !relCandidates.includes(targetBase)) {
-      relCandidates.push(targetBase)
-    }
-
-    const probePaths = []
-    const seen = new Set()
-    const addProbe = (candidate) => {
-      if (!candidate) return
-      const adapted = adaptPlatformSep(candidate, env)
-      const key = isWinPlatform(env) ? adapted.toLowerCase() : adapted
-      if (!seen.has(key)) {
-        seen.add(key)
-        probePaths.push(adapted)
+    if (allowDriveProbe) {
+      const relCandidates = []
+      const winDriveMatch = /^[A-Za-z]:\/(.*)$/.exec(normPortable)
+      if (winDriveMatch && winDriveMatch[1]) {
+        relCandidates.push(winDriveMatch[1])
+      } else if (normPortable.startsWith('/') && normPortable.length > 1) {
+        relCandidates.push(normPortable.slice(1))
       }
-    }
+      if (targetBase && !relCandidates.includes(targetBase)) {
+        relCandidates.push(targetBase)
+      }
 
-    if (isWinPlatform(env)) {
-      for (const rel of relCandidates) {
-        for (const drive of COMMON_WINDOWS_DRIVES) {
-          addProbe(`${drive}/${rel}`)
+      const probePaths = []
+      const seen = new Set()
+      const addProbe = (candidate) => {
+        if (!candidate) return
+        const adapted = adaptPlatformSep(candidate, env)
+        const key = isWinPlatform(env) ? adapted.toLowerCase() : adapted
+        if (!seen.has(key)) {
+          seen.add(key)
+          probePaths.push(adapted)
         }
       }
-    }
-    if (env?.userHome) {
-      for (const rel of relCandidates) {
-        addProbe(path.join(env.userHome, ...rel.split('/')))
-      }
-    }
 
-    for (const candidate of probePaths) {
-      if (dirExistsSync(candidate)) {
-        return { localPath: candidate, status: 'auto-mapped' }
+      if (isWinPlatform(env)) {
+        for (const rel of relCandidates) {
+          for (const drive of COMMON_WINDOWS_DRIVES) {
+            addProbe(`${drive}/${rel}`)
+          }
+        }
+      }
+      if (env?.userHome) {
+        for (const rel of relCandidates) {
+          addProbe(path.join(env.userHome, ...rel.split('/')))
+        }
+      }
+
+      for (const candidate of probePaths) {
+        if (dirExistsSync(candidate)) {
+          return { localPath: candidate, status: 'auto-mapped' }
+        }
       }
     }
 
@@ -412,4 +480,11 @@ export function autoMapWorkspacePath(portablePath, title = '', env = {}, existin
   } catch {
     return { localPath: String(portablePath || ''), status: 'unmapped' }
   }
+}
+
+/**
+ * Strictly map an additional environment directory path without guessing by basename, title, or drive probing.
+ */
+export function mapAdditionalDirectoryPath(portablePath, env = {}, pathMappings = {}) {
+  return autoMapWorkspacePath(portablePath, '', env, [], pathMappings, { strict: true })
 }

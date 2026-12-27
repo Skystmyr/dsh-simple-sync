@@ -28,11 +28,43 @@ import {
 } from '../paths.js'
 import { decryptPayload, encryptPayload } from './crypto.js'
 import { checkProfilePnpmHealth } from '../diagnostics.js'
+import { readWorkspacesCompat, getService as getServiceCompat } from '../compat/workspace.js'
+import { detectSessionPersistenceBackend, deleteSessionCompat } from '../compat/session.js'
+import {
+  isSessionCurrentlyActive,
+  deleteProjCacheEntry,
+  refreshSessionProjCache,
+  backfillMissingProjCaches,
+} from '../compat/projection.js'
+import {
+  buildKnownWorkspacesMap,
+  collectWorkspacesPayload,
+  mergeWorkspacesPayloads,
+  applyWorkspacesModule,
+  finalizeWorkspacesSync,
+} from './workspaces.js'
+import {
+  collectSchedulesPayload,
+  mergeSchedulesPayloads,
+  applySchedulesModule,
+} from './schedules.js'
+
+export {
+  buildKnownWorkspacesMap,
+  collectWorkspacesPayload,
+  mergeWorkspacesPayloads,
+  finalizeWorkspacesSync,
+  refreshSessionProjCache,
+  backfillMissingProjCaches,
+  collectSchedulesPayload,
+  mergeSchedulesPayloads,
+}
 
 const SELF_PLUGIN_NAMES = new Set(['dsh-simple-sync', 'simple-sync'])
 
 const SKIPPED_STORAGE_NAMES = new Set([
   'workspace.json',
+  'schedule.json',
   'dsh_prompt.json',
   'cost-meter',
   'dsh-context',
@@ -42,19 +74,7 @@ const SKIPPED_STORAGE_NAMES = new Set([
 ])
 
 function getService(ctx, name) {
-  if (!ctx) return null
-  if (typeof ctx.get === 'function') {
-    try {
-      return ctx.get(name) || null
-    } catch {
-      return null
-    }
-  }
-  try {
-    return ctx[name] || null
-  } catch {
-    return null
-  }
+  return getServiceCompat(ctx, name)
 }
 
 async function statSafe(p) {
@@ -189,79 +209,7 @@ function isBucketSelected(selections, keys, defaultVal = true) {
 }
 
 async function readWorkspaceListLocal(env, ctx) {
-  const results = []
-  const byId = new Map()
-  const wsJsonPath = path.join(env.dshHome, 'storages', 'workspace.json')
-  const wsJson = await readJsonSafe(wsJsonPath, null)
-
-  const wsReg = getService(ctx, 'workspaceRegistry')
-  if (wsReg && typeof wsReg.list === 'function') {
-    try {
-      const listed = await wsReg.list()
-      const arr = Array.isArray(listed) ? listed : Array.isArray(listed?.workspaces) ? listed.workspaces : []
-      for (const item of arr) {
-        if (!item || typeof item !== 'object') continue
-        const id = item.id || item.workspaceId || ''
-        const entry = {
-          id,
-          path: item.path || '',
-          title: item.title || '',
-          sessionIds: Array.isArray(item.sessionIds) ? [...item.sessionIds] : [],
-          createdAt: item.createdAt || null,
-          updatedAt: item.updatedAt || null,
-        }
-        results.push(entry)
-        if (id) byId.set(id, entry)
-      }
-    } catch {
-      // Fall through to workspace.json
-    }
-  }
-
-  const tableWs = wsJson?.tables?.workspaces
-  if (tableWs && typeof tableWs === 'object') {
-    const orderIds = Array.isArray(wsJson?.global?.workspaceIds) ? wsJson.global.workspaceIds : Object.keys(tableWs)
-    const seen = new Set()
-    const orderedKeys = [...orderIds, ...Object.keys(tableWs)]
-    for (const id of orderedKeys) {
-      if (seen.has(id) || !tableWs[id]) continue
-      seen.add(id)
-      const rec = tableWs[id]
-      if (byId.has(id)) {
-        const existing = byId.get(id)
-        if (!existing.sessionIds.length && Array.isArray(rec.sessionIds)) {
-          existing.sessionIds = [...rec.sessionIds]
-        }
-        if (!existing.title && rec.title) existing.title = rec.title
-        if (!existing.path && rec.path) existing.path = rec.path
-        if (!existing.createdAt && rec.createdAt) existing.createdAt = rec.createdAt
-        if (!existing.updatedAt && rec.updatedAt) existing.updatedAt = rec.updatedAt
-      } else {
-        const entry = {
-          id,
-          path: rec.path || '',
-          title: rec.title || '',
-          sessionIds: Array.isArray(rec.sessionIds) ? [...rec.sessionIds] : [],
-          createdAt: rec.createdAt || null,
-          updatedAt: rec.updatedAt || null,
-        }
-        results.push(entry)
-        byId.set(id, entry)
-      }
-    }
-  }
-
-  return {
-    workspaces: results,
-    wsJson,
-    wsJsonPath,
-    defaultWorkspaceId: wsJson?.global?.defaultWorkspaceId || null,
-    workspaceIds: Array.isArray(wsJson?.global?.workspaceIds)
-      ? [...wsJson.global.workspaceIds]
-      : results.map((w) => w.id).filter(Boolean),
-    archivedSessionIds: Array.isArray(wsJson?.global?.archivedSessionIds) ? [...wsJson.global.archivedSessionIds] : [],
-    pinnedSessionIds: Array.isArray(wsJson?.global?.pinnedSessionIds) ? [...wsJson.global.pinnedSessionIds] : [],
-  }
+  return readWorkspacesCompat(env, ctx)
 }
 
 async function buildEncodedWorkspaceLookup(env, ctx, cfg, baseline = null) {
@@ -867,6 +815,12 @@ async function applyPluginsModule(env, ctx, cfg, buffer, { trashRoot }) {
 // ---- Module 2: sessions/<wsKey>/<sessionId>/<filename> ---------------------
 
 async function collectSessionsModule(env, ctx, cfg, items, warnings, baseline = null) {
+  const backend = detectSessionPersistenceBackend(env, ctx)
+  if (!backend.supportsFileSync) {
+    if (backend.warning) warnings.push(backend.warning)
+    return
+  }
+
   const persistence = getService(ctx, 'sessionPersistence')
   if (persistence && typeof persistence.flush === 'function') {
     try {
@@ -968,209 +922,13 @@ async function resolveSessionTargetPath(env, ctx, cfg, relPath) {
   return { sessionId, localEncodedWs, targetAbsPath, autoMappedWarning }
 }
 
-function isSessionCurrentlyActive(ctx, sessionId) {
-  const sessionsSvc = getService(ctx, 'sessions')
-  if (!sessionsSvc || typeof sessionsSvc.get !== 'function') return false
-  const bare = normalizeSessionIdBare(sessionId)
-  const candidates = [sessionId, bare, `session-${bare}`]
-  for (const id of candidates) {
-    try {
-      if (sessionsSvc.get(id)) return true
-    } catch {
-      // Ignore lookup errors
-    }
-  }
-  return false
-}
-
-function getProjCacheTable(ctx) {
-  const storageDomain = getService(ctx, 'storageDomain')
-  if (!storageDomain || typeof storageDomain.get !== 'function') return null
-  try {
-    const domain = storageDomain.get('session_projcache')
-    if (!domain || typeof domain.table !== 'function') return null
-    return domain.table('sessions') || null
-  } catch {
-    return null
-  }
-}
-
-async function deleteProjCacheEntry(env, ctx, sessionId) {
-  const table = getProjCacheTable(ctx)
-  if (table && typeof table.delete === 'function') {
-    await table.delete(sessionId).catch(() => {})
-  }
-  const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
-  if (fsSync.existsSync(projCachePath)) {
-    await fs.unlink(projCachePath).catch(() => {})
-  }
-}
-
-function buildSessionSummaryFromObservation(ctx, obs, states) {
-  const header = obs?.header
-  if (!header?.id) return null
-  const metadata = states?.sessionListMetadata || obs?.projections?.values?.sessionListMetadata || null
-  const lastPromptAt = typeof metadata?.lastPromptAt === 'number' && Number.isFinite(metadata.lastPromptAt)
-    ? metadata.lastPromptAt
-    : 0
-  const updatedAt = Math.max(Number(header.createdAt) || 0, lastPromptAt)
-
-  let projections
-  const rawValues = obs?.projections?.values
-  if (rawValues && typeof rawValues === 'object') {
-    const projReg = getService(ctx, 'sessionProjections')
-    const allowedKeys = projReg && typeof projReg.summaryKeys === 'function'
-      ? projReg.summaryKeys()
-      : null
-    const values = {}
-    for (const [k, v] of Object.entries(rawValues)) {
-      if (allowedKeys && typeof allowedKeys.has === 'function' && !allowedKeys.has(k)) continue
-      values[k] = v
-    }
-    if (Object.keys(values).length > 0) {
-      projections = {
-        kind: 'cached',
-        asOfSeq: obs.projections.asOfSeq ?? -1,
-        values,
-      }
-    }
-  }
-
-  return {
-    sessionId: header.id,
-    updatedAt,
-    agentAvailable: false,
-    running: false,
-    blank: metadata?.blank ?? false,
-    ...(header.parentSession !== undefined ? { parentSessionId: header.parentSession } : {}),
-    ...(header.origin !== undefined ? { origin: header.origin } : {}),
-    ...(header.cwd !== undefined ? { cwd: header.cwd } : {}),
-    ...(projections !== undefined ? { projections } : {}),
-  }
-}
-
-export async function refreshSessionProjCache(env, ctx, sessionId, { emitLive = true } = {}) {
-  if (!ctx || !sessionId || isSessionCurrentlyActive(ctx, sessionId)) {
-    return { refreshed: false }
-  }
-  const query = getService(ctx, 'sessionQuery')
-  if (!query || typeof query.observeSession !== 'function') {
-    return { refreshed: false }
-  }
-
-  let obs = null
-  try {
-    obs = await query.observeSession(sessionId, { projectionMode: 'all' })
-    const header = obs?.header
-    if (!header?.id) return { refreshed: false }
-
-    const snapshot = typeof obs.data?.getStates === 'function' ? obs.data.getStates() : null
-    const rows = {}
-    if (snapshot?.meta && snapshot?.states) {
-      for (const [key, meta] of Object.entries(snapshot.meta)) {
-        if (meta?.stateVersion === undefined) continue
-        rows[key] = {
-          ver: meta.stateVersion,
-          seq: meta.seq,
-          val: structuredClone(snapshot.states[key]),
-        }
-      }
-    }
-
-    const identity = {
-      formatVersion: header.version,
-      createdAt: header.createdAt,
-      ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
-      isSeeded: Boolean(header.isSeeded),
-      inheritedEventCount: Number(obs.inheritedEventCount) || 0,
-    }
-    const record = { identity, rows }
-
-    const table = getProjCacheTable(ctx)
-    if (table && typeof table.put === 'function') {
-      await table.put(header.id, record)
-    } else if (env?.dshHome) {
-      const projCachePath = path.join(env.dshHome, 'storages', 'session_projcache', 'sessions', `${header.id}.json`)
-      await atomicWriteJson(projCachePath, { version: 7, record })
-    }
-
-    const summary = buildSessionSummaryFromObservation(ctx, obs, snapshot?.states)
-    if (emitLive && summary && typeof ctx.emit === 'function') {
-      try {
-        ctx.emit('api-session/added', summary)
-        if (summary.updatedAt > 0) {
-          ctx.emit('api-session/activity', header.id, summary.updatedAt)
-        }
-      } catch {
-        // Best-effort live sidebar notification
-      }
-    }
-
-    return {
-      refreshed: true,
-      sessionId: header.id,
-      updatedAt: summary?.updatedAt || header.createdAt || 0,
-    }
-  } catch {
-    // Best-effort projection cache rebuild
-    return { refreshed: false }
-  } finally {
-    try {
-      obs?.[Symbol.dispose]?.()
-    } catch {
-      // Ignore disposal errors
-    }
-  }
-}
-
-export async function backfillMissingProjCaches(env, ctx, cfg, { maxCount = 50 } = {}) {
-  const table = getProjCacheTable(ctx)
-  const query = getService(ctx, 'sessionQuery')
-  if (!table || typeof table.get !== 'function' || !query || typeof query.observeSession !== 'function') {
-    return 0
-  }
-
-  const sessionsRoot = path.join(env.dshHome, 'sessions')
-  let wsDirs
-  try {
-    wsDirs = await fs.readdir(sessionsRoot, { withFileTypes: true })
-  } catch {
-    return 0
-  }
-
-  const excludeBg = cfg?.excludeBackgroundSessions !== false
-  const missing = []
-  for (const wsDir of wsDirs) {
-    if (!wsDir.isDirectory() || isExcludedPath(wsDir.name)) continue
-    let sessEntries
-    try {
-      sessEntries = await fs.readdir(path.join(sessionsRoot, wsDir.name), { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const entry of sessEntries) {
-      const sid = entry.name
-      if (!entry.isDirectory() || isExcludedPath(sid)) continue
-      if (excludeBg && isBackgroundSessionId(sid)) continue
-      if (isSessionCurrentlyActive(ctx, sid)) continue
-      if (!table.get(sid)) {
-        missing.push(sid)
-        if (missing.length >= maxCount) break
-      }
-    }
-    if (missing.length >= maxCount) break
-  }
-
-  let rebuilt = 0
-  for (const sid of missing) {
-    const res = await refreshSessionProjCache(env, ctx, sid, { emitLive: true })
-    if (res?.refreshed) rebuilt++
-  }
-  return rebuilt
-}
-
 async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mtimeMs }) {
   const warnings = []
+  const backend = detectSessionPersistenceBackend(env, ctx)
+  if (!backend.supportsFileSync) {
+    if (backend.warning) warnings.push(backend.warning)
+    return { skipped: true, warnings }
+  }
   const { sessionId, localEncodedWs, targetAbsPath, autoMappedWarning } = await resolveSessionTargetPath(env, ctx, cfg, relPath)
   if (cfg?.excludeBackgroundSessions === true && isBackgroundSessionId(sessionId)) {
     return { skipped: true, warnings }
@@ -1208,28 +966,25 @@ async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mt
 
 async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot }) {
   const warnings = []
+  const backend = detectSessionPersistenceBackend(env, ctx)
+  if (!backend.supportsFileSync) {
+    if (backend.warning) warnings.push(backend.warning)
+    return { skipped: true, warnings }
+  }
   const { sessionId, targetAbsPath } = await resolveSessionTargetPath(env, ctx, cfg, relPath)
   if (isSessionCurrentlyActive(ctx, sessionId)) {
     warnings.push(`会话 ${sessionId} 当前正处于打开状态，已跳过删除 ${relPath} 以保护文件锁`)
     return { skipped: true, warnings }
   }
-  if (fsSync.existsSync(targetAbsPath)) {
-    if (trashRoot) {
-      await moveToTrash(trashRoot, relPath, targetAbsPath, 'deleted')
-    }
-    await fs.unlink(targetAbsPath).catch(() => {})
-    await removeEmptyParentDirs(path.dirname(targetAbsPath), path.join(env.dshHome, 'sessions'))
+  const delRes = await deleteSessionCompat(env, ctx, sessionId, targetAbsPath, {
+    trashRoot,
+    relPath,
+    deleteProjCache: (sid) => deleteProjCacheEntry(env, ctx, sid),
+  })
+  if (Array.isArray(delRes?.warnings) && delRes.warnings.length > 0) {
+    warnings.push(...delRes.warnings)
   }
-  // Also remove orphan projection cache from both memory and disk so deleted sessions do not reappear
-  await deleteProjCacheEntry(env, ctx, sessionId)
-  if (ctx && typeof ctx.emit === 'function') {
-    try {
-      ctx.emit('api-session/removed', sessionId)
-    } catch {
-      // Best-effort live notification
-    }
-  }
-  return { deleted: true, warnings }
+  return { deleted: Boolean(delRes?.deleted), warnings }
 }
 
 // ---- Module 3: attachments/<relPath> ---------------------------------------
@@ -1245,905 +1000,7 @@ async function collectAttachmentsModule(env, cfg, items) {
   }
 }
 
-// ---- Module 4: meta/workspaces.json ----------------------------------------
-
-const WS_TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000
-const WS_TOMBSTONE_MAX_ENTRIES = 200
-
-function parseTimestampMs(val) {
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val)
-  if (typeof val === 'string' && val.trim()) {
-    const ms = Date.parse(val)
-    if (Number.isFinite(ms) && ms > 0) return Math.round(ms)
-  }
-  return 0
-}
-
-function canAutoCreateDirectory(localPath, env = {}) {
-  const raw = String(localPath || '').trim()
-  if (!raw) return { ok: false, reason: 'empty-path' }
-  if (/\$\{[A-Z0-9_]+\}/.test(raw)) return { ok: false, reason: 'unexpanded-var' }
-  const isWin = (env?.platform || process.platform) === 'win32'
-  if (isWin) {
-    if (!/^[A-Za-z]:[\\/]/.test(raw)) {
-      return { ok: false, reason: 'not-absolute-win' }
-    }
-    const trimmed = raw.replace(/[\\/]+$/, '')
-    if (trimmed.length <= 2) {
-      return { ok: false, reason: 'drive-root' }
-    }
-    const driveRoot = `${raw[0].toUpperCase()}:\\`
-    if (!fsSync.existsSync(driveRoot)) {
-      return { ok: false, reason: 'missing-drive', driveRoot }
-    }
-    return { ok: true }
-  }
-  if (!raw.startsWith('/') || raw === '/') {
-    return { ok: false, reason: 'not-absolute-posix' }
-  }
-  return { ok: true }
-}
-
-function normalizeDeletedWorkspacesMap(raw, nowMs = Date.now()) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const entries = []
-  for (const [k, v] of Object.entries(raw)) {
-    if (!v || typeof v !== 'object') continue
-    const portablePath = String(v.portablePath || k || '').trim()
-    const key = normWsPathKey(portablePath || k)
-    if (!key) continue
-    const deletedAtMs = parseTimestampMs(v.deletedAtMs)
-    if (deletedAtMs <= 0) continue
-    if (nowMs - deletedAtMs > WS_TOMBSTONE_TTL_MS) continue
-    entries.push([
-      key,
-      {
-        id: String(v.id || ''),
-        portablePath: portablePath || key,
-        title: String(v.title || ''),
-        deletedAtMs,
-        deletedBy: String(v.deletedBy || ''),
-      },
-    ])
-  }
-  entries.sort((a, b) => b[1].deletedAtMs - a[1].deletedAtMs || a[0].localeCompare(b[0]))
-  const kept = entries.slice(0, WS_TOMBSTONE_MAX_ENTRIES)
-  kept.sort((a, b) => a[0].localeCompare(b[0]))
-  const out = {}
-  for (const [k, v] of kept) {
-    out[k] = v
-  }
-  return out
-}
-
-export function buildKnownWorkspacesMap(workspaces = [], env = {}, cfg = {}) {
-  const out = {}
-  for (const ws of Array.isArray(workspaces) ? workspaces : []) {
-    if (!ws || typeof ws !== 'object') continue
-    const portablePath = ws.portablePath || (ws.path ? toPortablePath(ws.path, env, cfg?.pathMappings) : '')
-    const pKey = normWsPathKey(portablePath)
-    if (!pKey) continue
-    out[pKey] = {
-      id: String(ws.id || ''),
-      portablePath,
-      title: String(ws.title || ''),
-      createdAtMs: parseTimestampMs(ws.createdAtMs || ws.createdAt),
-    }
-  }
-  return out
-}
-
-export async function collectWorkspacesPayload(env, ctx, cfg, options = {}) {
-  const data = await readWorkspaceListLocal(env, ctx)
-  const wsStat = await statSafe(data.wsJsonPath)
-  const baselineEntry = options?.baseline?.entries?.['meta/workspaces.json'] || null
-  const prevKnown = options?.knownWorkspaces ?? baselineEntry?.knownWorkspaces ?? null
-  const prevDeleted = normalizeDeletedWorkspacesMap(
-    options?.deletedWorkspaces ?? baselineEntry?.deletedWorkspaces ?? null,
-  )
-
-  const workspaces = data.workspaces.map((ws) => {
-    const entry = {
-      id: ws.id,
-      title: ws.title || '',
-      portablePath: toPortablePath(ws.path, env, cfg?.pathMappings),
-      sessionIds: Array.isArray(ws.sessionIds) ? ws.sessionIds : [],
-    }
-    const createdAtMs = parseTimestampMs(ws.createdAt)
-    if (createdAtMs > 0) entry.createdAtMs = createdAtMs
-    return entry
-  })
-
-  // Detect explicit local workspace deletions by comparing against the last synced knownWorkspaces baseline.
-  // Workspaces that were never in knownWorkspaces (e.g., unmapped remote workspaces or first run after upgrade)
-  // are NEVER marked as deleted here.
-  const deletedWorkspaces = { ...prevDeleted }
-  const currentByKey = new Map()
-  const currentIds = new Set()
-  for (const ws of workspaces) {
-    const pKey = normWsPathKey(ws.portablePath)
-    if (pKey) currentByKey.set(pKey, ws)
-    if (ws.id) currentIds.add(ws.id)
-  }
-
-  // If a previously deleted workspace was re-created locally (newer createdAtMs), clear its tombstone
-  for (const [pKey, tomb] of Object.entries(deletedWorkspaces)) {
-    const cur = currentByKey.get(pKey)
-    if (cur && (cur.createdAtMs || 0) > tomb.deletedAtMs) {
-      delete deletedWorkspaces[pKey]
-    }
-  }
-
-  if (cfg?.syncWorkspaceDeletions !== false && prevKnown && typeof prevKnown === 'object') {
-    const nowMs = Date.now()
-    for (const [rawKey, prev] of Object.entries(prevKnown)) {
-      if (!prev || typeof prev !== 'object') continue
-      const pKey = normWsPathKey(prev.portablePath || rawKey)
-      if (!pKey) continue
-      const stillExists = currentByKey.has(pKey) || (prev.id && currentIds.has(prev.id))
-      if (!stillExists && !deletedWorkspaces[pKey]) {
-        const deletedAtMs = Math.max(nowMs, (parseTimestampMs(prev.createdAtMs) || 0) + 1)
-        deletedWorkspaces[pKey] = {
-          id: String(prev.id || ''),
-          portablePath: String(prev.portablePath || rawKey),
-          title: String(prev.title || ''),
-          deletedAtMs,
-          deletedBy: String(cfg?.deviceName || ''),
-        }
-      }
-    }
-  }
-
-  const normalizedDeleted = normalizeDeletedWorkspacesMap(deletedWorkspaces)
-  if (workspaces.length === 0 && !data.wsJson && Object.keys(normalizedDeleted).length === 0) return null
-
-  const payload = {
-    schemaVersion: 1,
-    defaultWorkspaceId: data.defaultWorkspaceId ?? null,
-    workspaceIds: data.workspaceIds,
-    archivedSessionIds: data.archivedSessionIds,
-    pinnedSessionIds: data.pinnedSessionIds,
-    workspaces,
-    ...(Object.keys(normalizedDeleted).length > 0 ? { deletedWorkspaces: normalizedDeleted } : {}),
-  }
-  const item = makeJsonItem('meta/workspaces.json', payload, wsStat?.mtimeMs || Date.now())
-  return {
-    payload,
-    item,
-    mtimeMs: wsStat?.mtimeMs || Date.now(),
-    knownWorkspaces: buildKnownWorkspacesMap(workspaces, env, cfg),
-    deletedWorkspaces: normalizedDeleted,
-  }
-}
-
-async function collectWorkspacesModule(env, ctx, cfg, items, baseline = null) {
-  const collected = await collectWorkspacesPayload(env, ctx, cfg, { baseline })
-  if (!collected) return
-  items.set('meta/workspaces.json', collected.item)
-}
-
-function dedupeStrings(arr) {
-  const out = []
-  const seen = new Set()
-  for (const v of Array.isArray(arr) ? arr : []) {
-    const s = String(v || '').trim()
-    if (!s || seen.has(s)) continue
-    seen.add(s)
-    out.push(s)
-  }
-  return out
-}
-
-function normWsPathKey(p) {
-  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-}
-
-/**
- * Structurally merge two meta/workspaces.json payloads so two devices never wipe out
- * each other's workspace registrations, sessionIds memberships, or archivedSessionIds,
- * while propagating explicit workspace deletions via tombstones (`deletedWorkspaces`).
- *
- * - On conflict (both modified or no prior baseline): full union of workspaces,
- *   per-workspace sessionIds, archivedSessionIds, pinnedSessionIds, and deletedWorkspaces.
- * - On local-modified (remote unchanged): preserves any remote workspace whose
- *   directory does not exist locally (unmapped) unless it has an explicit tombstone,
- *   and preserves remote-only/background archivedSessionIds.
- * - Tombstone resolution: a tombstone removes a matching workspace if `deletedAtMs >= createdAtMs`;
- *   re-creating a workspace after deletion (`createdAtMs > deletedAtMs`) clears the older tombstone.
- */
-export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {}) {
-  const {
-    reason = 'conflict',
-    localMtimeMs = 0,
-    remoteMtimeMs = 0,
-    env = {},
-    pathMappings = {},
-    syncWorkspaceDeletions = true,
-  } = options
-  const localObj = localPayload && typeof localPayload === 'object' ? localPayload : null
-  const remoteObj = remotePayload && typeof remotePayload === 'object' ? remotePayload : null
-  if (!localObj && !remoteObj) return null
-  if (!remoteObj) return localObj
-  if (!localObj) return remoteObj
-
-  const isLocalOnlyEdit = reason === 'local-modified'
-  const localWsList = Array.isArray(localObj.workspaces) ? localObj.workspaces : []
-  const remoteWsList = Array.isArray(remoteObj.workspaces) ? remoteObj.workspaces : []
-
-  // Merge workspace deletion tombstones (keep newest deletedAtMs per portablePath key)
-  const mergedDeleted = normalizeDeletedWorkspacesMap(remoteObj.deletedWorkspaces)
-  const localDeleted = normalizeDeletedWorkspacesMap(localObj.deletedWorkspaces)
-  for (const [k, tomb] of Object.entries(localDeleted)) {
-    if (!mergedDeleted[k] || tomb.deletedAtMs > mergedDeleted[k].deletedAtMs) {
-      mergedDeleted[k] = tomb
-    }
-  }
-
-  const mergedWorkspaces = []
-  const byPathKey = new Map()
-  const byId = new Map()
-
-  const addOrMergeWs = (ws, preferNewerMeta = false) => {
-    if (!ws || typeof ws !== 'object') return
-    const pKey = normWsPathKey(ws.portablePath)
-    const existing = (pKey && byPathKey.get(pKey)) || (ws.id && byId.get(ws.id)) || null
-    const incomingIds = dedupeStrings(ws.sessionIds)
-    const incomingCreatedMs = parseTimestampMs(ws.createdAtMs || ws.createdAt)
-    if (!existing) {
-      const entry = {
-        id: ws.id || '',
-        title: ws.title || '',
-        portablePath: ws.portablePath || '',
-        sessionIds: incomingIds,
-        ...(incomingCreatedMs > 0 ? { createdAtMs: incomingCreatedMs } : {}),
-      }
-      mergedWorkspaces.push(entry)
-      if (pKey) byPathKey.set(pKey, entry)
-      if (entry.id) byId.set(entry.id, entry)
-    } else {
-      if (preferNewerMeta) {
-        if (ws.title) existing.title = ws.title
-        if (ws.portablePath) existing.portablePath = ws.portablePath
-      } else {
-        if (!existing.title && ws.title) existing.title = ws.title
-        if (!existing.portablePath && ws.portablePath) existing.portablePath = ws.portablePath
-      }
-      if (!existing.id && ws.id) {
-        existing.id = ws.id
-        byId.set(existing.id, existing)
-      }
-      const prevCreatedMs = parseTimestampMs(existing.createdAtMs)
-      const bestCreatedMs = Math.max(prevCreatedMs, incomingCreatedMs)
-      if (bestCreatedMs > 0) existing.createdAtMs = bestCreatedMs
-      existing.sessionIds = dedupeStrings([...existing.sessionIds, ...incomingIds])
-    }
-  }
-
-  if (isLocalOnlyEdit) {
-    // Local is authoritative for workspaces that exist locally, but preserve remote workspaces
-    // whose folders are absent on this machine (unmapped) unless explicitly tombstoned.
-    for (const lws of localWsList) {
-      addOrMergeWs(lws, true)
-    }
-    const localForAutoMap = localWsList.map((w) => ({
-      id: w.id,
-      title: w.title,
-      path: fromPortablePath(w.portablePath || '', env, pathMappings),
-    }))
-    for (const rws of remoteWsList) {
-      const pKey = normWsPathKey(rws.portablePath)
-      if (syncWorkspaceDeletions && pKey && mergedDeleted[pKey]) {
-        const rCreated = parseTimestampMs(rws.createdAtMs || rws.createdAt)
-        if (rCreated <= mergedDeleted[pKey].deletedAtMs) {
-          continue
-        }
-      }
-      const matchedLocally = (pKey && byPathKey.has(pKey)) || (rws.id && byId.has(rws.id))
-      if (matchedLocally) {
-        // Keep union of sessionIds if remote had sessions not yet reflected locally
-        addOrMergeWs(rws, false)
-        continue
-      }
-      const mapped = autoMapWorkspacePath(rws.portablePath, rws.title, env, localForAutoMap, pathMappings)
-      if (mapped.status === 'unmapped') {
-        addOrMergeWs(rws, false)
-      }
-    }
-  } else {
-    // True conflict or first-time merge: prefer newer side's ordering, union everything
-    const remoteNewer = Number(remoteMtimeMs) > Number(localMtimeMs)
-    const primary = remoteNewer ? remoteWsList : localWsList
-    const secondary = remoteNewer ? localWsList : remoteWsList
-    for (const ws of primary) addOrMergeWs(ws, true)
-    for (const ws of secondary) addOrMergeWs(ws, false)
-  }
-
-  // Resolve tombstones against alive workspaces:
-  // - If workspace was re-created AFTER deletion (createdAtMs > deletedAtMs), clear tombstone and keep alive.
-  // - Otherwise (deletedAtMs >= createdAtMs), tombstone wins and removes workspace.
-  let finalWorkspaces = mergedWorkspaces
-  if (syncWorkspaceDeletions && Object.keys(mergedDeleted).length > 0) {
-    finalWorkspaces = mergedWorkspaces.filter((ws) => {
-      const pKey = normWsPathKey(ws.portablePath)
-      let tombKey = pKey && mergedDeleted[pKey] ? pKey : null
-      if (!tombKey && ws.id) {
-        for (const [k, t] of Object.entries(mergedDeleted)) {
-          if (t.id && t.id === ws.id) {
-            tombKey = k
-            break
-          }
-        }
-      }
-      if (!tombKey) return true
-      const tomb = mergedDeleted[tombKey]
-      const wsCreated = parseTimestampMs(ws.createdAtMs || ws.createdAt)
-      if (wsCreated > tomb.deletedAtMs) {
-        delete mergedDeleted[tombKey]
-        return true
-      }
-      return false
-    })
-  }
-
-  // Merge archivedSessionIds:
-  // - On conflict: always union so neither device unarchives the other's archived/background tasks.
-  // - On local-modified: keep all local archived IDs, PLUS any remote archived background session IDs
-  //   (never accidentally unarchive mnemon-* tasks) and any remote archived IDs belonging to unmapped workspaces.
-  let mergedArchived
-  if (isLocalOnlyEdit) {
-    const localArch = dedupeStrings(localObj.archivedSessionIds)
-    const localArchSet = new Set(localArch)
-    const localSessionSet = new Set()
-    for (const lws of localWsList) {
-      for (const sid of Array.isArray(lws.sessionIds) ? lws.sessionIds : []) {
-        localSessionSet.add(String(sid))
-      }
-    }
-    const preservedRemoteArch = []
-    for (const sid of dedupeStrings(remoteObj.archivedSessionIds)) {
-      if (localArchSet.has(sid)) continue
-      // Never drop background task archives or sessions that weren't explicitly restored to a local workspace
-      if (isBackgroundSessionId(sid) || !localSessionSet.has(sid)) {
-        preservedRemoteArch.push(sid)
-      }
-    }
-    mergedArchived = dedupeStrings([...localArch, ...preservedRemoteArch])
-  } else {
-    mergedArchived = dedupeStrings([
-      ...(Array.isArray(localObj.archivedSessionIds) ? localObj.archivedSessionIds : []),
-      ...(Array.isArray(remoteObj.archivedSessionIds) ? remoteObj.archivedSessionIds : []),
-    ])
-  }
-
-  const archivedSet = new Set(mergedArchived)
-  const mergedPinned = dedupeStrings([
-    ...(Array.isArray(localObj.pinnedSessionIds) ? localObj.pinnedSessionIds : []),
-    ...(isLocalOnlyEdit ? [] : Array.isArray(remoteObj.pinnedSessionIds) ? remoteObj.pinnedSessionIds : []),
-  ]).filter((sid) => !archivedSet.has(sid))
-
-  const mergedWorkspaceIds = dedupeStrings(finalWorkspaces.map((w) => w.id).filter(Boolean))
-  const finalDeleted = normalizeDeletedWorkspacesMap(mergedDeleted)
-
-  return {
-    schemaVersion: 1,
-    defaultWorkspaceId: localObj.defaultWorkspaceId ?? remoteObj.defaultWorkspaceId ?? null,
-    workspaceIds: mergedWorkspaceIds,
-    archivedSessionIds: mergedArchived,
-    pinnedSessionIds: mergedPinned,
-    workspaces: finalWorkspaces,
-    ...(Object.keys(finalDeleted).length > 0 ? { deletedWorkspaces: finalDeleted } : {}),
-  }
-}
-
-function sessionExistsOnDiskSync(env, sessionId) {
-  const sessionsRoot = path.join(env.dshHome, 'sessions')
-  try {
-    const wsDirs = fsSync.readdirSync(sessionsRoot, { withFileTypes: true })
-    for (const d of wsDirs) {
-      if (!d.isDirectory()) continue
-      if (fsSync.existsSync(path.join(sessionsRoot, d.name, sessionId))) return true
-    }
-  } catch {
-    // Ignore
-  }
-  return false
-}
-
-async function applyWorkspaceSessionMembership(env, ctx, cfg, pendingState, downloadedSessions = [], warnings = []) {
-  const wsReg = getService(ctx, 'workspaceRegistry')
-  const mappedWorkspaceSessions = Array.isArray(pendingState?.mappedWorkspaceSessions)
-    ? pendingState.mappedWorkspaceSessions
-    : []
-  const remoteArchived = new Set(Array.isArray(pendingState?.remoteArchived) ? pendingState.remoteArchived : [])
-  const remotePinned = new Set(Array.isArray(pendingState?.remotePinned) ? pendingState.remotePinned : [])
-  const hasRemoteState = Boolean(pendingState)
-  const localState = await readWorkspaceListLocal(env, ctx)
-
-  if (wsReg && typeof wsReg.list === 'function') {
-    const liveWorkspaces = (await wsReg.list()) || []
-    const liveById = new Map()
-    const liveByEncoded = new Map()
-    const attachedAnywhere = new Set()
-
-    for (const lw of liveWorkspaces) {
-      const lwId = lw?.id || lw?.workspaceId
-      if (lwId) liveById.set(lwId, lw)
-      if (lw?.path) liveByEncoded.set(encodeSessionCwd(lw.path), lw)
-      const curIds = Array.isArray(lw.record?.sessionIds)
-        ? lw.record.sessionIds
-        : Array.isArray(lw.sessionIds)
-          ? lw.sessionIds
-          : []
-      for (const sid of curIds) attachedAnywhere.add(String(sid))
-    }
-
-    // Also include workspace.json sessionIds (since liveWs.sessionIds getter may filter by startup header index)
-    for (const ws of localState.workspaces) {
-      for (const sid of Array.isArray(ws.sessionIds) ? ws.sessionIds : []) {
-        attachedAnywhere.add(String(sid))
-      }
-    }
-
-    // 1) Attach sessions declared in remote/merged meta/workspaces.json
-    for (const entry of mappedWorkspaceSessions) {
-      const liveWs = liveById.get(entry.wsId)
-      if (!liveWs || typeof liveWs.attachSession !== 'function') continue
-      const wsTableRec = localState.wsJson?.tables?.workspaces?.[entry.wsId]
-      const curSet = new Set([
-        ...(Array.isArray(liveWs.record?.sessionIds) ? liveWs.record.sessionIds : []),
-        ...(Array.isArray(liveWs.sessionIds) ? liveWs.sessionIds : []),
-        ...(Array.isArray(wsTableRec?.sessionIds) ? wsTableRec.sessionIds : []),
-      ])
-      // Iterate in reverse because DSH's WorkspaceEntity.attachSession prepends to the front of sessionIds
-      for (let idx = entry.sessionIds.length - 1; idx >= 0; idx--) {
-        const sid = entry.sessionIds[idx]
-        if (!sid || curSet.has(sid) || remoteArchived.has(sid) || isBackgroundSessionId(sid)) continue
-        try {
-          await liveWs.attachSession(sid)
-          wsReg.sessionPaths?.set?.(sid, entry.localPath)
-          curSet.add(sid)
-          attachedAnywhere.add(sid)
-        } catch (err) {
-          const msg = formatErrorReason(err)
-          if (!/hold no such session|not found/i.test(msg) || sessionExistsOnDiskSync(env, sid)) {
-            warnings.push(`绑定会话 ${sid} 到工作区失败: ${msg}`)
-          }
-        }
-      }
-    }
-
-    // 2) Fallback auto-grouping: ensure any freshly downloaded non-background, non-archived session
-    //    is attached to its matching local workspace by encoded cwd
-    const localArchivedNow = new Set([...(localState.archivedSessionIds || []), ...remoteArchived])
-    for (const dl of downloadedSessions) {
-      const sid = dl?.sessionId
-      const encWs = dl?.localEncodedWs
-      if (!sid || !encWs || isBackgroundSessionId(sid) || localArchivedNow.has(sid) || attachedAnywhere.has(sid)) {
-        continue
-      }
-      const liveWs = liveByEncoded.get(encWs)
-      if (!liveWs || typeof liveWs.attachSession !== 'function') continue
-      try {
-        await liveWs.attachSession(sid)
-        wsReg.sessionPaths?.set?.(sid, liveWs.path)
-        attachedAnywhere.add(sid)
-      } catch {
-        // Best-effort fallback attachment
-      }
-    }
-
-    if (hasRemoteState) {
-      // 3) Sync pinned sessions
-      const localPinned = new Set(localState.pinnedSessionIds || [])
-      if (typeof wsReg.pinSession === 'function') {
-        for (const sid of remotePinned) {
-          if (!localPinned.has(sid) && !remoteArchived.has(sid)) {
-            await wsReg.pinSession(sid).catch((err) => {
-              const msg = formatErrorReason(err)
-              if (!/hold no such session|not found/i.test(msg)) {
-                warnings.push(`置顶会话 ${sid} 失败: ${msg}`)
-              }
-            })
-          }
-        }
-      }
-      if (typeof wsReg.unpinSession === 'function') {
-        for (const sid of localPinned) {
-          if (!remotePinned.has(sid)) {
-            await wsReg.unpinSession(sid).catch((err) => warnings.push(`取消置顶会话 ${sid} 失败: ${formatErrorReason(err)}`))
-          }
-        }
-      }
-
-      // 4) Sync archived sessions (AFTER sessions have landed on disk!)
-      const localArchived = new Set(localState.archivedSessionIds || [])
-      if (typeof wsReg.archiveSession === 'function') {
-        for (const sid of remoteArchived) {
-          if (localArchived.has(sid)) continue
-          if (cfg?.excludeBackgroundSessions === true && isBackgroundSessionId(sid) && !sessionExistsOnDiskSync(env, sid)) {
-            continue
-          }
-          await wsReg.archiveSession(sid).catch((err) => {
-            const msg = formatErrorReason(err)
-            // Silently ignore missing-session errors for unmapped or filtered background sessions
-            if (/hold no such session|not found/i.test(msg) && (isBackgroundSessionId(sid) || !sessionExistsOnDiskSync(env, sid))) {
-              return
-            }
-            warnings.push(`归档会话 ${sid} 失败: ${msg}`)
-          })
-        }
-      }
-      if (typeof wsReg.unarchiveSession === 'function') {
-        for (const sid of localArchived) {
-          if (!remoteArchived.has(sid)) {
-            // NEVER automatically unarchive Mnemon background task sessions!
-            if (isBackgroundSessionId(sid)) continue
-            await wsReg.unarchiveSession(sid).catch((err) => warnings.push(`取消归档会话 ${sid} 失败: ${formatErrorReason(err)}`))
-          }
-        }
-      }
-    }
-    return
-  }
-
-  // Offline / unit-test fallback: reconcile any downloaded session not yet listed in workspace.json
-  if (downloadedSessions.length > 0 && localState.wsJson?.tables?.workspaces) {
-    const wsTable = localState.wsJson.tables.workspaces
-    const byEncoded = new Map()
-    const attachedAnywhere = new Set()
-    for (const [id, rec] of Object.entries(wsTable)) {
-      if (rec?.path) byEncoded.set(encodeSessionCwd(rec.path), { id, rec })
-      for (const sid of Array.isArray(rec?.sessionIds) ? rec.sessionIds : []) {
-        attachedAnywhere.add(String(sid))
-      }
-    }
-    const archivedSet = new Set(localState.wsJson?.global?.archivedSessionIds || [])
-    let dirty = false
-    for (const dl of downloadedSessions) {
-      const sid = dl?.sessionId
-      const encWs = dl?.localEncodedWs
-      if (!sid || !encWs || isBackgroundSessionId(sid) || archivedSet.has(sid) || attachedAnywhere.has(sid)) {
-        continue
-      }
-      const target = byEncoded.get(encWs)
-      if (!target) continue
-      if (!Array.isArray(target.rec.sessionIds)) target.rec.sessionIds = []
-      target.rec.sessionIds.push(sid)
-      attachedAnywhere.add(sid)
-      dirty = true
-    }
-    if (dirty) {
-      await atomicWriteJson(localState.wsJsonPath, localState.wsJson)
-    }
-  }
-}
-
-export async function finalizeWorkspacesSync(
-  env,
-  ctx,
-  cfg,
-  { pendingWorkspaceState = null, downloadedSessions = [], deletedWorkspaces = null } = {},
-) {
-  const warnings = []
-  if (pendingWorkspaceState || (downloadedSessions && downloadedSessions.length > 0)) {
-    await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, downloadedSessions, warnings)
-  }
-  if (cfg?.modules?.sessions !== false) {
-    await backfillMissingProjCaches(env, ctx, cfg).catch(() => 0)
-  }
-  const normalizedDeleted = normalizeDeletedWorkspacesMap(deletedWorkspaces)
-  const collected = await collectWorkspacesPayload(env, ctx, cfg, {
-    knownWorkspaces: null,
-    deletedWorkspaces: normalizedDeleted,
-  })
-  return {
-    warnings,
-    localHash: collected?.item?.sha256 || null,
-    localMtimeMs: collected?.mtimeMs || null,
-    localSize: collected?.item?.size || null,
-    knownWorkspaces: collected?.knownWorkspaces || {},
-    deletedWorkspaces: collected?.deletedWorkspaces || normalizedDeleted,
-  }
-}
-
-async function applyWorkspacesModule(
-  env,
-  ctx,
-  cfg,
-  buffer,
-  { trashRoot, deferSessionMembership = false, prevKnownWorkspaces = null },
-) {
-  const warnings = []
-  const unmappedWorkspaces = []
-  const newPathMappings = {}
-  const remote = JSON.parse(buffer.toString('utf8'))
-  const remoteWorkspaces = Array.isArray(remote?.workspaces) ? remote.workspaces : []
-  const remoteDeleted = normalizeDeletedWorkspacesMap(remote?.deletedWorkspaces)
-  const autoCreateMissing = cfg?.autoCreateMissingWorkspaces !== false
-  const syncDeletions = cfg?.syncWorkspaceDeletions !== false
-  const wsJsonPath = path.join(env.dshHome, 'storages', 'workspace.json')
-
-  if (trashRoot && fsSync.existsSync(wsJsonPath)) {
-    await moveToTrash(trashRoot, 'meta/workspaces.json', wsJsonPath, 'overwritten')
-  }
-
-  const localState = await readWorkspaceListLocal(env, ctx)
-  const wsReg = getService(ctx, 'workspaceRegistry')
-  const isWin = (env?.platform || process.platform) === 'win32'
-  const normCmp = (p) => {
-    const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
-    return isWin ? s.toLowerCase() : s
-  }
-
-  const resolveOrCreateWorkspacePath = async (rws, existingWorkspaces, skipVerb) => {
-    const mapped = autoMapWorkspacePath(
-      rws.portablePath,
-      rws.title,
-      env,
-      existingWorkspaces,
-      cfg?.pathMappings,
-    )
-    if (mapped.status !== 'unmapped') return mapped
-    if (!autoCreateMissing) {
-      unmappedWorkspaces.push({
-        title: rws.title || '',
-        portablePath: rws.portablePath,
-        attemptedLocalPath: mapped.localPath,
-      })
-      warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过${skipVerb}`)
-      return null
-    }
-    const dirCheck = canAutoCreateDirectory(mapped.localPath, env)
-    if (!dirCheck.ok) {
-      unmappedWorkspaces.push({
-        title: rws.title || '',
-        portablePath: rws.portablePath,
-        attemptedLocalPath: mapped.localPath,
-      })
-      if (dirCheck.reason === 'missing-drive') {
-        warnings.push(
-          `工作区 "${rws.title || rws.portablePath}" 目标盘符 ${dirCheck.driveRoot} 在本机不存在 (${mapped.localPath})，已跳过${skipVerb}，可在路径映射中手动指定本地目录`,
-        )
-      } else {
-        warnings.push(`工作区 "${rws.title || rws.portablePath}" 目录在本机不存在 (${mapped.localPath})，已跳过${skipVerb}`)
-      }
-      return null
-    }
-    try {
-      await fs.mkdir(mapped.localPath, { recursive: true })
-      return { localPath: mapped.localPath, status: 'created' }
-    } catch (err) {
-      unmappedWorkspaces.push({
-        title: rws.title || '',
-        portablePath: rws.portablePath,
-        attemptedLocalPath: mapped.localPath,
-      })
-      warnings.push(`自动创建工作区目录 "${mapped.localPath}" 失败: ${formatErrorReason(err)}`)
-      return null
-    }
-  }
-
-  if (wsReg && typeof wsReg.create === 'function') {
-    // Live DSH runtime: ALWAYS use official workspaceRegistry API, never overwrite workspace.json directly!
-    const currentByPath = new Map()
-    const currentById = new Map()
-    for (const ws of localState.workspaces) {
-      if (ws.path) currentByPath.set(normCmp(ws.path), ws)
-      if (ws.id) currentById.set(ws.id, ws)
-    }
-
-    const liveListBefore = typeof wsReg.list === 'function' ? (await wsReg.list()) || [] : []
-    const liveByIdBefore = new Map()
-    for (const lw of liveListBefore) {
-      const lwId = lw?.id || lw?.workspaceId
-      if (lwId) liveByIdBefore.set(lwId, lw)
-    }
-
-    // 1) Delete locally registered workspaces that have an effective remote tombstone (keeps disk folder intact)
-    const deletedLocalIds = new Set()
-    if (syncDeletions && Object.keys(remoteDeleted).length > 0 && typeof wsReg.delete === 'function') {
-      const activeRemoteKeys = new Set(remoteWorkspaces.map((w) => normWsPathKey(w.portablePath)).filter(Boolean))
-      const activeRemoteIds = new Set(remoteWorkspaces.map((w) => w.id).filter(Boolean))
-      for (const lws of localState.workspaces) {
-        if (!lws?.id) continue
-        const lPortable = lws.path ? toPortablePath(lws.path, env, cfg?.pathMappings) : ''
-        const lKey = normWsPathKey(lPortable)
-        if ((lKey && activeRemoteKeys.has(lKey)) || activeRemoteIds.has(lws.id)) continue
-        const tomb = (lKey && remoteDeleted[lKey]) || Object.values(remoteDeleted).find((t) => t.id && t.id === lws.id)
-        if (!tomb) continue
-        const lCreatedMs = parseTimestampMs(lws.createdAt)
-        const prevKnown = (lKey && prevKnownWorkspaces?.[lKey]) || null
-        const sameAsLastSync = Boolean(
-          prevKnown &&
-          (lCreatedMs === 0 || (parseTimestampMs(prevKnown.createdAtMs) > 0 && parseTimestampMs(prevKnown.createdAtMs) === lCreatedMs)),
-        )
-        if (!sameAsLastSync && lCreatedMs > tomb.deletedAtMs) continue
-        try {
-          await wsReg.delete(lws.id)
-          deletedLocalIds.add(lws.id)
-          if (lws.path) currentByPath.delete(normCmp(lws.path))
-          currentById.delete(lws.id)
-        } catch (err) {
-          warnings.push(`同步删除工作区 "${lws.title || lws.path}" 失败: ${formatErrorReason(err)}`)
-        }
-      }
-    }
-
-    const remainingLocalWorkspaces = localState.workspaces.filter((w) => !deletedLocalIds.has(w.id))
-
-    const mappedOrderIds = []
-    const mappedWorkspaceSessions = []
-    for (const rws of remoteWorkspaces) {
-      const mapped = await resolveOrCreateWorkspacePath(rws, remainingLocalWorkspaces, '创建')
-      if (!mapped) continue
-      if (mapped.status === 'auto-mapped') {
-        newPathMappings[rws.portablePath] = mapped.localPath
-      }
-
-      const existing = currentByPath.get(normCmp(mapped.localPath)) || (rws.id ? currentById.get(rws.id) : null)
-      let targetWsId = existing?.id || null
-      if (!existing) {
-        try {
-          // Official DSH signature: workspaceRegistry.create(path: string, title?: string)
-          const created = await wsReg.create(mapped.localPath, rws.title || undefined)
-          const createdId = created?.id || created?.workspaceId || rws.id
-          if (createdId) {
-            targetWsId = createdId
-            mappedOrderIds.push(createdId)
-            currentByPath.set(normCmp(mapped.localPath), { id: createdId, path: mapped.localPath, title: rws.title })
-          }
-        } catch (err) {
-          warnings.push(`创建工作区 "${rws.title || mapped.localPath}" 失败: ${formatErrorReason(err)}`)
-        }
-      } else {
-        mappedOrderIds.push(existing.id)
-        if (rws.title && existing.title !== rws.title) {
-          const liveWs = liveByIdBefore.get(existing.id)
-          try {
-            if (liveWs && typeof liveWs.setTitle === 'function') {
-              await liveWs.setTitle(rws.title)
-            } else if (typeof wsReg.setTitle === 'function') {
-              await wsReg.setTitle(existing.id, rws.title)
-            }
-          } catch (err) {
-            warnings.push(`更新工作区标题 "${rws.title}" 失败: ${formatErrorReason(err)}`)
-          }
-        }
-      }
-      if (targetWsId && Array.isArray(rws.sessionIds) && rws.sessionIds.length > 0) {
-        mappedWorkspaceSessions.push({
-          wsId: targetWsId,
-          localPath: mapped.localPath,
-          sessionIds: rws.sessionIds,
-        })
-      }
-    }
-
-    // Reorder workspaces if insertBefore is available
-    if (typeof wsReg.insertBefore === 'function' && mappedOrderIds.length > 1) {
-      for (let i = 0; i < mappedOrderIds.length - 1; i++) {
-        try {
-          await wsReg.insertBefore(mappedOrderIds[i], mappedOrderIds[i + 1])
-        } catch {
-          // Best-effort ordering
-        }
-      }
-    }
-
-    const pendingWorkspaceState = {
-      mappedWorkspaceSessions,
-      remoteArchived: Array.isArray(remote?.archivedSessionIds) ? remote.archivedSessionIds : [],
-      remotePinned: Array.isArray(remote?.pinnedSessionIds) ? remote.pinnedSessionIds : [],
-    }
-
-    if (!deferSessionMembership) {
-      await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, [], warnings)
-    }
-
-    const updatedPathMappings =
-      Object.keys(newPathMappings).length > 0
-        ? { ...(cfg?.pathMappings || {}), ...newPathMappings }
-        : undefined
-    const effectiveCfg = updatedPathMappings ? { ...cfg, pathMappings: updatedPathMappings } : cfg
-    const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg, {
-      knownWorkspaces: null,
-      deletedWorkspaces: remoteDeleted,
-    })
-    const st = await statSafe(wsJsonPath)
-    return {
-      applied: true,
-      warnings,
-      unmappedWorkspaces,
-      updatedPathMappings,
-      deletedWorkspaces: remoteDeleted,
-      knownWorkspaces: collectedAfter?.knownWorkspaces || {},
-      pendingWorkspaceState: deferSessionMembership ? pendingWorkspaceState : null,
-      localHash: collectedAfter?.item?.sha256 || null,
-      localMtimeMs: st?.mtimeMs || Date.now(),
-      localSize: collectedAfter?.item?.size ?? buffer.length,
-    }
-  }
-
-  // Offline / unit-test fallback (no ctx.workspaceRegistry): write storages/workspace.json safely
-  const existingJson = localState.wsJson || {
-    unit: { name: 'workspace', version: 2 },
-    global: {
-      initialized: true,
-      defaultWorkspaceId: null,
-      workspaceIds: [],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-    tables: { workspaces: {} },
-  }
-
-  const existingTable = existingJson.tables?.workspaces || {}
-  const existingByPath = new Map()
-  for (const [id, rec] of Object.entries(existingTable)) {
-    if (rec?.path) existingByPath.set(normCmp(rec.path), { id, rec })
-  }
-
-  const nextTables = {}
-  const nextIds = []
-  for (const rws of remoteWorkspaces) {
-    const mapped = await resolveOrCreateWorkspacePath(rws, localState.workspaces, '写入')
-    if (!mapped) continue
-    if (mapped.status === 'auto-mapped') {
-      newPathMappings[rws.portablePath] = mapped.localPath
-    }
-    const prevRec = existingByPath.get(normCmp(mapped.localPath))?.rec || (rws.id ? existingTable[rws.id] : null)
-    const id = rws.id || `ws-${nextIds.length + 1}`
-    nextIds.push(id)
-    const createdAtIso = prevRec?.createdAt
-      || (parseTimestampMs(rws.createdAtMs) > 0 ? new Date(parseTimestampMs(rws.createdAtMs)).toISOString() : new Date().toISOString())
-    nextTables[id] = {
-      path: mapped.localPath,
-      title: rws.title || path.basename(mapped.localPath),
-      sessionIds: Array.isArray(rws.sessionIds) ? rws.sessionIds : [],
-      createdAt: createdAtIso,
-      updatedAt: new Date().toISOString(),
-    }
-  }
-
-  const nextDoc = {
-    unit: existingJson.unit || { name: 'workspace', version: 2 },
-    global: {
-      initialized: true,
-      defaultWorkspaceId: remote?.defaultWorkspaceId ?? null,
-      workspaceIds: nextIds,
-      archivedSessionIds: Array.isArray(remote?.archivedSessionIds) ? remote.archivedSessionIds : [],
-      pinnedSessionIds: Array.isArray(remote?.pinnedSessionIds) ? remote.pinnedSessionIds : [],
-    },
-    tables: {
-      ...(existingJson.tables || {}),
-      workspaces: nextTables,
-    },
-  }
-
-  await atomicWriteJson(wsJsonPath, nextDoc)
-  const st = await statSafe(wsJsonPath)
-  const updatedPathMappings =
-    Object.keys(newPathMappings).length > 0
-      ? { ...(cfg?.pathMappings || {}), ...newPathMappings }
-      : undefined
-  const effectiveCfg = updatedPathMappings ? { ...cfg, pathMappings: updatedPathMappings } : cfg
-  const collectedAfter = await collectWorkspacesPayload(env, ctx, effectiveCfg, {
-    knownWorkspaces: null,
-    deletedWorkspaces: remoteDeleted,
-  })
-  return {
-    applied: true,
-    warnings,
-    unmappedWorkspaces,
-    updatedPathMappings,
-    deletedWorkspaces: remoteDeleted,
-    knownWorkspaces: collectedAfter?.knownWorkspaces || {},
-    pendingWorkspaceState: null,
-    localHash: collectedAfter?.item?.sha256 || null,
-    localMtimeMs: st?.mtimeMs || Date.now(),
-    localSize: collectedAfter?.item?.size ?? buffer.length,
-  }
-}
+// ---- Module 4: meta/workspaces.json (delegated to ./workspaces.js) --------
 
 // ---- Module 5: skills/<relPath> --------------------------------------------
 
@@ -2547,15 +1404,28 @@ export async function collectLocalItems(env, ctx, cfg = {}, options = {}) {
   const warnings = []
   const mods = cfg?.modules || {}
   const secretsPassphrase = options?.secretsPassphrase || ''
+  const bypassCircuitBreaker = Boolean(options?.bypassCircuitBreaker)
 
   if (mods.plugins !== false) {
     await collectPluginsModule(env, ctx, cfg, items, warnings)
   }
   if (mods.workspaces !== false) {
-    await collectWorkspacesModule(env, ctx, cfg, items, options?.baseline || null)
+    const collected = await collectWorkspacesPayload(env, ctx, cfg, {
+      baseline: options?.baseline || null,
+      bypassCircuitBreaker,
+    })
+    if (collected?.warnings?.length) warnings.push(...collected.warnings)
+    if (collected?.item) items.set('meta/workspaces.json', collected.item)
   }
   if (mods.sessions !== false) {
     await collectSessionsModule(env, ctx, cfg, items, warnings, options?.baseline || null)
+  }
+  if (mods.schedules === true) {
+    const collectedSched = await collectSchedulesPayload(env, ctx, cfg, {
+      baseline: options?.baseline || null,
+    })
+    if (collectedSched?.warnings?.length) warnings.push(...collectedSched.warnings)
+    if (collectedSched?.item) items.set('meta/schedules.json', collectedSched.item)
   }
   if (mods.attachments === true) {
     await collectAttachmentsModule(env, cfg, items)
@@ -2584,13 +1454,22 @@ export async function applyRemoteWrite(env, ctx, cfg, relPath, buffer, options =
     secretsPassphrase = '',
     deferSessionMembership = false,
     prevKnownWorkspaces = null,
+    bypassCircuitBreaker = false,
   } = options
 
   if (norm === 'meta/plugins.json') {
     return applyPluginsModule(env, ctx, cfg, buffer, { trashRoot })
   }
   if (norm === 'meta/workspaces.json') {
-    return applyWorkspacesModule(env, ctx, cfg, buffer, { trashRoot, deferSessionMembership, prevKnownWorkspaces })
+    return applyWorkspacesModule(env, ctx, cfg, buffer, {
+      trashRoot,
+      deferSessionMembership,
+      prevKnownWorkspaces,
+      bypassCircuitBreaker,
+    })
+  }
+  if (norm === 'meta/schedules.json') {
+    return applySchedulesModule(env, ctx, cfg, buffer, { trashRoot })
   }
   if (norm === 'meta/secrets.enc.json') {
     return applySecretsModule(env, cfg, buffer, { trashRoot, secretsPassphrase })
@@ -2627,7 +1506,13 @@ export async function applyRemoteDelete(env, ctx, cfg, relPath, options = {}) {
   const { trashRoot = env.trashDir } = options
 
   // Protect core metadata files from accidental remote deletion
-  if (norm === 'meta/plugins.json' || norm === 'meta/workspaces.json' || norm === 'meta/secrets.enc.json' || norm.startsWith('config/')) {
+  if (
+    norm === 'meta/plugins.json' ||
+    norm === 'meta/workspaces.json' ||
+    norm === 'meta/schedules.json' ||
+    norm === 'meta/secrets.enc.json' ||
+    norm.startsWith('config/')
+  ) {
     return { skipped: true, warnings: [`保护核心元数据文件，已跳过删除: ${norm}`] }
   }
   if (norm.startsWith('sessions/')) {
@@ -2713,11 +1598,35 @@ export async function inspectLocalModules(env, ctx, cfg = {}) {
   const pdBytes = pdItems.reduce((acc, d) => acc + (d.totalBytes || 0), 0)
 
   const credStat = await statSafe(path.join(env.dshHome, '.credentials.yaml'))
+  const sessionBackend = detectSessionPersistenceBackend(env, ctx)
+  const schedDoc = await readJsonSafe(path.join(env.dshHome, 'storages', 'schedule.json'), null)
+  const schedCount = schedDoc?.tables?.tasks && typeof schedDoc.tables.tasks === 'object'
+    ? Object.keys(schedDoc.tables.tasks).length
+    : 0
+  const multiDirCount = wsData.workspaces.filter((w) => Array.isArray(w.resources) && w.resources.length > 1).length
 
   return {
     plugins: { enabled: mods.plugins !== false, count: bundleCount, fileCount: pkg ? 1 : 0 },
-    sessions: { enabled: mods.sessions !== false, count: sessionCount, fileCount: sessionFileCount, totalBytes: sessionBytes },
-    workspaces: { enabled: mods.workspaces !== false, count: wsData.workspaces.length, fileCount: wsData.workspaces.length > 0 ? 1 : 0 },
+    sessions: {
+      enabled: mods.sessions !== false,
+      count: sessionCount,
+      fileCount: sessionFileCount,
+      totalBytes: sessionBytes,
+      backend: sessionBackend.kind,
+    },
+    workspaces: {
+      enabled: mods.workspaces !== false,
+      count: wsData.workspaces.length,
+      multiDirCount,
+      storageVersion: wsData.storageVersion ?? null,
+      fileCount: wsData.workspaces.length > 0 ? 1 : 0,
+    },
+    schedules: {
+      enabled: mods.schedules === true,
+      count: schedCount,
+      storageVersion: schedDoc?.unit?.version ?? null,
+      fileCount: schedDoc ? 1 : 0,
+    },
     skills: { enabled: mods.skills !== false, fileCount: skillFiles.length, totalBytes: skillBytes },
     config: { enabled: mods.config !== false, rowCount: configRowCount, patchExists, groups: mods.configGroups || { settings: true, models: true, mcp: true, prompts: true } },
     pluginData: { enabled: mods.pluginData !== false, bucketCount: pdItems.filter((d) => d.exists).length, fileCount: pdFiles, totalBytes: pdBytes },

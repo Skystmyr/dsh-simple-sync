@@ -24,8 +24,11 @@ import {
   discoverPluginData,
   isBackgroundSessionRelPath,
   mergeWorkspacesPayloads,
+  mergeSchedulesPayloads,
   finalizeWorkspacesSync,
 } from './modules/collector.js'
+import { detectDshRuntimeCapabilities } from './compat/workspace.js'
+import { detectSessionPersistenceBackend } from './compat/session.js'
 
 const CRED_KEY_WEBDAV = 'simple-sync/webdav'
 const CRED_KEY_GIT = 'simple-sync/git'
@@ -66,12 +69,17 @@ export function createDefaultConfig() {
         prompts: true,
       },
       pluginData: true,
+      schedules: false,
       attachments: false,
       secrets: false,
     },
     excludeBackgroundSessions: true,
     autoCreateMissingWorkspaces: true,
     syncWorkspaceDeletions: true,
+    syncMultiDirEnvironments: true,
+    schedules: {
+      allowMultiDeviceExecution: false,
+    },
     attachmentMaxSizeMB: 25,
     pluginDataSelections: {
       mnemon: true,
@@ -351,6 +359,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       const { items: localItems, warnings: collectWarnings } = await collectLocalItems(env, ctx, cfg, {
         secretsPassphrase,
         baseline,
+        bypassCircuitBreaker,
       })
 
       if (signal.aborted) {
@@ -396,6 +405,9 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       const downloadedSessions = []
       let effectiveCfg = cfg
 
+      const sessionBackend = detectSessionPersistenceBackend(env, ctx)
+      const sessionFileSyncBlocked = !sessionBackend.supportsFileSync
+
       const engineResult = await runSyncEngine({
         adapter,
         localItems,
@@ -410,9 +422,33 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           bypassCircuitBreaker,
           concurrency: adapter.recommendedConcurrency || 2,
         },
-        shouldIgnorePath: cfg.excludeBackgroundSessions === true ? isBackgroundSessionRelPath : null,
-        canMergePath: (relPath) => relPath === 'meta/workspaces.json',
+        shouldIgnorePath: (relPath) => {
+          if (sessionFileSyncBlocked && typeof relPath === 'string' && relPath.startsWith('sessions/')) {
+            return true
+          }
+          if (cfg.excludeBackgroundSessions === true && isBackgroundSessionRelPath(relPath)) {
+            return true
+          }
+          return false
+        },
+        canMergePath: (relPath) => relPath === 'meta/workspaces.json' || relPath === 'meta/schedules.json',
         mergeItem: async (relPath, { localBuffer, remoteBuffer, localMtimeMs, remoteMtimeMs, reason }) => {
+          if (relPath === 'meta/schedules.json') {
+            const localObj = localBuffer ? JSON.parse(localBuffer.toString('utf8')) : null
+            const remoteObj = remoteBuffer ? JSON.parse(remoteBuffer.toString('utf8')) : null
+            const merged = mergeSchedulesPayloads(localObj, remoteObj, {
+              reason,
+              localMtimeMs,
+              remoteMtimeMs,
+            })
+            if (!merged) return null
+            const mergedBuffer = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8')
+            return {
+              mergedBuffer,
+              applyLocal: reason !== 'local-modified',
+              uploadRemote: true,
+            }
+          }
           if (relPath !== 'meta/workspaces.json') return null
           const localObj = localBuffer ? JSON.parse(localBuffer.toString('utf8')) : null
           const remoteObj = remoteBuffer ? JSON.parse(remoteBuffer.toString('utf8')) : null
@@ -428,20 +464,41 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           latestDeletedWorkspaces = merged.deletedWorkspaces || {}
           const mergedBuffer = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8')
           // On local-modified (remote unchanged), only re-apply locally if merged actually added
-          // sessions into an existing local workspace; otherwise we only preserved unmapped remote
-          // workspaces or propagated tombstones for the upload and don't need to rewrite local workspace.json.
+          // sessions or environment resources into an existing local workspace; otherwise we only
+          // preserved unmapped remote workspaces or propagated tombstones for the upload.
           let shouldApplyLocal = true
           if (reason === 'local-modified' && localObj) {
-            const localWsByPath = new Map()
+            const localByIdentity = new Map()
+            const localByPath = new Map()
             for (const lw of Array.isArray(localObj.workspaces) ? localObj.workspaces : []) {
+              const info = {
+                sessions: new Set(Array.isArray(lw.sessionIds) ? lw.sessionIds : []),
+                resourcesCount: Array.isArray(lw.environment?.resources) ? lw.environment.resources.length : 0,
+              }
+              if (lw.syncId) localByIdentity.set(`sync:${lw.syncId}`, info)
+              if (lw.id) localByIdentity.set(`id:${lw.id}`, info)
               const k = String(lw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-              localWsByPath.set(k, new Set(Array.isArray(lw.sessionIds) ? lw.sessionIds : []))
+              if (k) {
+                const list = localByPath.get(k) || []
+                list.push(info)
+                localByPath.set(k, list)
+              }
             }
             shouldApplyLocal = false
             for (const mw of Array.isArray(merged.workspaces) ? merged.workspaces : []) {
-              const k = String(mw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-              const lSet = localWsByPath.get(k)
-              if (lSet && (Array.isArray(mw.sessionIds) ? mw.sessionIds : []).some((sid) => !lSet.has(sid))) {
+              let match =
+                (mw.syncId && localByIdentity.get(`sync:${mw.syncId}`)) ||
+                (mw.id && localByIdentity.get(`id:${mw.id}`)) ||
+                null
+              if (!match) {
+                const k = String(mw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                const list = k ? localByPath.get(k) : null
+                if (list && list.length === 1) match = list[0]
+              }
+              if (!match) continue
+              const hasNewSessions = (Array.isArray(mw.sessionIds) ? mw.sessionIds : []).some((sid) => !match.sessions.has(sid))
+              const mergedResCount = Array.isArray(mw.environment?.resources) ? mw.environment.resources.length : 0
+              if (hasNewSessions || mergedResCount > match.resourcesCount) {
                 shouldApplyLocal = true
                 break
               }
@@ -474,6 +531,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             mtimeMs: meta?.mtimeMs,
             secretsPassphrase,
             deferSessionMembership: true,
+            bypassCircuitBreaker,
             prevKnownWorkspaces: baseline?.entries?.['meta/workspaces.json']?.knownWorkspaces || null,
           })
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
@@ -492,8 +550,10 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           }
           if (relPath.startsWith('sessions/') && res?.applied && res?.sessionId) {
             downloadedSessions.push({
+              relPath,
               sessionId: res.sessionId,
               localEncodedWs: res.localEncodedWs,
+              targetAbsPath: res.targetAbsPath,
             })
           }
           return res
@@ -516,8 +576,14 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             pendingWorkspaceState,
             downloadedSessions,
             deletedWorkspaces: latestDeletedWorkspaces,
+            bypassCircuitBreaker,
           })
           const baselineUpdates = {}
+          if (postRes?.sessionBaselineUpdates && typeof postRes.sessionBaselineUpdates === 'object') {
+            for (const [sKey, sPatch] of Object.entries(postRes.sessionBaselineUpdates)) {
+              baselineUpdates[sKey] = sPatch
+            }
+          }
           if (effectiveCfg.modules?.workspaces !== false) {
             const wsPatch = {
               knownWorkspaces: postRes?.knownWorkspaces || {},
@@ -634,17 +700,32 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
   }
 
   async function getState() {
-    const [config, credentialsStatus, history, modulesInfo, discoveredPluginData, systemProxy] = await Promise.all([
-      loadConfig(),
+    const cfgLoaded = await loadConfig()
+    const [credentialsStatus, history, modulesInfo, discoveredPluginData, systemProxy, wsJson] = await Promise.all([
       getCredentialsStatus(),
       loadHistory(),
-      inspectLocalModules(env, ctx, await loadConfig()),
+      inspectLocalModules(env, ctx, cfgLoaded),
       discoverPluginData(env),
       detectSystemProxy(),
+      readJsonSafe(path.join(env.dshHome, 'storages', 'workspace.json'), null),
     ])
+    const caps = detectDshRuntimeCapabilities(ctx, wsJson, env)
+    const sessionPersistence = detectSessionPersistenceBackend(env, ctx)
+    const runtimeCompat = {
+      dshCompatVersion: caps.dshCompatVersion,
+      hasEnvironments: caps.hasEnvironments,
+      hasFindByMainDirectory: caps.hasFindByMainDirectory,
+      hasDeleteSession: caps.hasDeleteSession,
+      timerKey: caps.timerKey,
+      storageVersion: caps.storageVersion,
+      sessionBackend: sessionPersistence.kind,
+      sessionSupportsFileSync: sessionPersistence.supportsFileSync,
+      capabilities: caps.capabilities,
+    }
     return {
-      config,
+      config: cfgLoaded,
       env,
+      runtimeCompat,
       credentialsStatus,
       progress,
       lastResult: lastResult || history[0] || null,

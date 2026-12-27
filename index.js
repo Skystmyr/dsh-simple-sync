@@ -1,4 +1,5 @@
 import { createSyncManager } from './src/manager.js'
+import { setupAutoSyncTimers, logCompatWarning } from './src/compat/timer.js'
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -25,34 +26,35 @@ export function apply(ctx) {
   }
 
   // ---- Auto-sync scheduler -------------------------------------------------
-  let startupTimerDisposer = null
-  let intervalDisposer = null
+  let schedulerHandle = null
+  let schedulerStatus = { ok: true, timerKey: null, warning: null }
 
   async function setupScheduler() {
-    if (startupTimerDisposer) {
-      startupTimerDisposer()
-      startupTimerDisposer = null
+    if (schedulerHandle && typeof schedulerHandle.dispose === 'function') {
+      try {
+        schedulerHandle.dispose()
+      } catch {
+        // Ignore cleanup errors
+      }
+      schedulerHandle = null
     }
-    if (intervalDisposer) {
-      intervalDisposer()
-      intervalDisposer = null
-    }
-    const timer = ctx.get('timer')
-    if (!timer) return
-    const cfg = await manager.loadConfig()
-    if (cfg.autoSync?.onStartup) {
-      const delayMs = Math.max(5, Number(cfg.autoSync.startupDelaySec) || 20) * 1000
-      startupTimerDisposer = timer.timeout(() => {
-        manager.runSync({ mode: 'incremental' }).catch(() => {})
-      }, delayMs)
-    }
-    const intervalMin = Number(cfg.autoSync?.intervalMinutes) || 0
-    if (intervalMin >= 5) {
-      intervalDisposer = timer.interval(() => {
-        if (!manager.isRunning()) {
-          manager.runSync({ mode: 'incremental' }).catch(() => {})
-        }
-      }, intervalMin * 60 * 1000)
+    try {
+      const cfg = await manager.loadConfig()
+      schedulerHandle = await setupAutoSyncTimers(
+        ctx,
+        cfg,
+        (opts) => manager.runSync(opts),
+        { isRunning: () => manager.isRunning() },
+      )
+      schedulerStatus = {
+        ok: Boolean(schedulerHandle?.ok),
+        timerKey: schedulerHandle?.timerKey || null,
+        warning: schedulerHandle?.warning || null,
+      }
+    } catch (err) {
+      const msg = `初始化自动同步调度器失败: ${err?.message || String(err)}`
+      logCompatWarning(ctx, msg)
+      schedulerStatus = { ok: false, timerKey: null, warning: msg }
     }
   }
 
@@ -65,7 +67,10 @@ export function apply(ctx) {
       {
         path: '/api/simple-sync/state',
         methods: ['GET'],
-        handler: async () => jsonResponse(await manager.getState()),
+        handler: async () => {
+          const state = await manager.getState()
+          return jsonResponse({ ...state, schedulerStatus })
+        },
       },
       {
         path: '/api/simple-sync/config',
@@ -73,8 +78,10 @@ export function apply(ctx) {
         handler: async (req) => {
           const body = await readJsonBody(req)
           const config = await manager.saveConfig(body)
-          await setupScheduler().catch(() => {})
-          return jsonResponse({ ok: true, config })
+          await setupScheduler().catch((err) => {
+            logCompatWarning(ctx, `保存配置后重建自动同步调度器失败: ${err?.message || String(err)}`)
+          })
+          return jsonResponse({ ok: true, config, schedulerStatus })
         },
       },
       {
@@ -207,6 +214,8 @@ export function apply(ctx) {
             activeBackend: state.config.activeBackend,
             deviceName: state.config.deviceName,
             env: state.env,
+            runtimeCompat: state.runtimeCompat,
+            schedulerStatus,
             credentialsStatus: state.credentialsStatus,
             systemProxy: state.systemProxy,
             modules: state.config.modules,
@@ -313,10 +322,16 @@ export function apply(ctx) {
 
   // Start scheduler on load and clean up on unload
   ctx.effect(() => {
-    setupScheduler().catch(() => {})
+    setupScheduler().catch((err) => {
+      logCompatWarning(ctx, `启动自动同步调度器失败: ${err?.message || String(err)}`)
+    })
     return () => {
-      if (startupTimerDisposer) startupTimerDisposer()
-      if (intervalDisposer) intervalDisposer()
+      if (schedulerHandle && typeof schedulerHandle.dispose === 'function') {
+        try {
+          schedulerHandle.dispose()
+        } catch {}
+        schedulerHandle = null
+      }
       for (const d of disposers) {
         try {
           d()
