@@ -223,8 +223,21 @@ export async function removeEmptyParentDirs(startDir, stopDir) {
 // ---- 7-day Local Recycle Bin (Trash) ---------------------------------------
 
 const TRASH_INDEX = 'index.json'
+const trashWriteQueues = new Map()
 
 export async function saveBufferToTrash(trashRoot, relPath, buf, reason, originalAbsPath = '') {
+  const key = path.resolve(trashRoot)
+  const previous = trashWriteQueues.get(key) || Promise.resolve()
+  const current = previous.catch(() => {}).then(() => writeBufferToTrash(trashRoot, relPath, buf, reason, originalAbsPath))
+  trashWriteQueues.set(key, current)
+  try {
+    return await current
+  } finally {
+    if (trashWriteQueues.get(key) === current) trashWriteQueues.delete(key)
+  }
+}
+
+async function writeBufferToTrash(trashRoot, relPath, buf, reason, originalAbsPath) {
   await ensureDir(path.join(trashRoot, 'blobs'))
   const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
   const blobPath = path.join(trashRoot, 'blobs', `${id}.bin`)

@@ -65,6 +65,11 @@ export function apply(ctx) {
 
     const routes = [
       {
+        path: '/api/simple-sync/refresh-state',
+        methods: ['GET'],
+        handler: async () => jsonResponse(manager.getRefreshState()),
+      },
+      {
         path: '/api/simple-sync/state',
         methods: ['GET'],
         handler: async () => {
@@ -221,6 +226,7 @@ export function apply(ctx) {
             modules: state.config.modules,
             modulesInfo: state.modulesInfo,
             progress: state.progress,
+            refreshState: manager.getRefreshState(),
             lastResult: state.lastResult,
             recentHistoryCount: state.history.length,
           }

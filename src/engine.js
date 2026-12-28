@@ -1,4 +1,5 @@
 import { sha256Buffer } from './utils.js'
+import { buildSessionDeletionPolicy } from './compat/session-sync.js'
 
 const TOMBSTONE_TTL_MS = 60 * 24 * 3600 * 1000 // 60 days
 const CACHE_BUFFER_MAX_BYTES = 2 * 1024 * 1024 // 2 MB
@@ -540,6 +541,9 @@ export async function runSyncEngine({
   }
 
   // 5. Execute planned actions with per-item fault isolation and per-file checkpoints
+  // The snapshot and plan are fixed before any worker starts: a file tombstone
+  // must not delete a logical session which has another copy or a pending write.
+  const sessionDeletionPolicy = buildSessionDeletionPolicy(remoteFiles, plan, itemsMap, calibratedNow(), shouldIgnorePath)
   const nextManifestFiles = {}
   for (const [k, v] of Object.entries(remoteFiles)) {
     nextManifestFiles[k] = { ...v }
@@ -741,7 +745,7 @@ export async function runSyncEngine({
         manifestNeedsSync = true
         actions.push({ ...action, status: 'done' })
       } else if (type === 'delete-local') {
-        const delRes = await applyLocalDelete(relPath, { trashRoot })
+        const delRes = await applyLocalDelete(relPath, { trashRoot, sessionDeletionPolicy })
         if (delRes?.skipped) {
           stats.skipped++
           actions.push({ ...action, status: 'skipped' })
@@ -821,7 +825,7 @@ export async function runSyncEngine({
 
   if (!aborted && !rateLimited && typeof postSync === 'function') {
     try {
-      const postRes = await postSync({ actions, nextBaseline, nextManifestFiles })
+      const postRes = await postSync({ actions, nextBaseline, nextManifestFiles, sessionDeletionPolicy })
       if (postRes?.warnings?.length) warnings.push(...postRes.warnings)
       if (postRes?.baselineUpdates && typeof postRes.baselineUpdates === 'object') {
         for (const [k, patch] of Object.entries(postRes.baselineUpdates)) {

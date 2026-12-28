@@ -30,6 +30,7 @@ import { decryptPayload, encryptPayload } from './crypto.js'
 import { checkProfilePnpmHealth } from '../diagnostics.js'
 import { readWorkspacesCompat, getService as getServiceCompat } from '../compat/workspace.js'
 import { detectSessionPersistenceBackend, deleteSessionCompat } from '../compat/session.js'
+import { sessionArtifactExists } from '../compat/session-sync.js'
 import {
   isSessionCurrentlyActive,
   deleteProjCacheEntry,
@@ -964,7 +965,7 @@ async function applySessionWrite(env, ctx, cfg, relPath, buffer, { trashRoot, mt
   }
 }
 
-async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot }) {
+async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot, sessionDeletionPolicy }) {
   const warnings = []
   const backend = detectSessionPersistenceBackend(env, ctx)
   if (!backend.supportsFileSync) {
@@ -980,11 +981,41 @@ async function applySessionDelete(env, ctx, cfg, relPath, { trashRoot }) {
     trashRoot,
     relPath,
     deleteProjCache: (sid) => deleteProjCacheEntry(env, ctx, sid),
+    validateDelete: async ({ performDelete }) => {
+      // Remote tombstones are file-level. Only remove the local session when
+      // all known remote/local paths and this entire run's plan agree.
+      if (!sessionDeletionPolicy?.deletedSessionIds?.has(sessionId) ||
+          !sessionDeletionPolicy?.deletePaths?.has(relPath)) return
+      const live = getService(ctx, 'sessions')
+      if (typeof live?.get !== 'function' || live.get(sessionId) != null) return
+      if (typeof ctx?.waterfall === 'function') {
+        const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+        if (!Array.isArray(activity) || activity.length > 0 || live.get(sessionId) != null) return
+      }
+      return await performDelete()
+    },
+    validateReserved: async ({ persistence }) => {
+      const live = getService(ctx, 'sessions')
+      if (typeof live?.get !== 'function' || live.get(sessionId) != null) return false
+      if (typeof ctx?.waterfall === 'function') {
+        const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+        if (!Array.isArray(activity) || activity.length > 0 || live.get(sessionId) != null) return false
+      }
+      const snapshot = await persistence.stat(sessionId)
+      // The official registry protects a subagent while its creator exists.
+      // Wait for the creator to disappear instead of bypassing that policy.
+      if (snapshot?.header?.origin === 'subagent' && snapshot.header.parentSession) {
+        const parent = snapshot.header.parentSession
+        if (live.get(parent) != null || await persistence.stat(parent) !== undefined ||
+            await sessionArtifactExists(env, parent)) return false
+      }
+      return true
+    },
   })
   if (Array.isArray(delRes?.warnings) && delRes.warnings.length > 0) {
     warnings.push(...delRes.warnings)
   }
-  return { deleted: Boolean(delRes?.deleted), warnings }
+  return { deleted: Boolean(delRes?.deleted), skipped: Boolean(delRes?.skipped), warnings }
 }
 
 // ---- Module 3: attachments/<relPath> ---------------------------------------
@@ -1503,7 +1534,7 @@ export async function applyRemoteWrite(env, ctx, cfg, relPath, buffer, options =
 
 export async function applyRemoteDelete(env, ctx, cfg, relPath, options = {}) {
   const norm = normalizeRelPath(relPath)
-  const { trashRoot = env.trashDir } = options
+  const { trashRoot = env.trashDir, sessionDeletionPolicy = null } = options
 
   // Protect core metadata files from accidental remote deletion
   if (
@@ -1516,7 +1547,7 @@ export async function applyRemoteDelete(env, ctx, cfg, relPath, options = {}) {
     return { skipped: true, warnings: [`保护核心元数据文件，已跳过删除: ${norm}`] }
   }
   if (norm.startsWith('sessions/')) {
-    return applySessionDelete(env, ctx, cfg, norm, { trashRoot })
+    return applySessionDelete(env, ctx, cfg, norm, { trashRoot, sessionDeletionPolicy })
   }
   if (norm.startsWith('attachments/')) {
     const subParts = norm.split('/').slice(1)

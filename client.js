@@ -751,6 +751,7 @@ window.__ModuleLoader__.load({
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       }
       const resp = await fetch(path, init)
       let data = null
@@ -770,6 +771,135 @@ window.__ModuleLoader__.load({
         throw err
       }
       return data
+    }
+
+    // A lightweight Host revision covers UI, scheduled, and tool-triggered syncs.
+    function observeSessionRefresh(ctx) {
+      let disposed = false
+      let timer = null
+      let polling = false
+      let observed = null
+      let requested = 0
+      let completed = 0
+      let refreshing = false
+      let pollController = null
+      let pollTimeout = null
+      let repoll = false
+
+      async function refreshSessions() {
+        if (disposed || refreshing || requested === completed) return
+        let sessions
+        try {
+          sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions
+        } catch {
+          return
+        }
+        if (typeof sessions?.refresh !== 'function') return
+
+        const target = requested
+        refreshing = true
+        let succeeded = false
+        try {
+          // The first call can join a list pull started before sync finished.
+          // A second pull starts after that one settles and includes the sync.
+          await sessions.refresh()
+          if (disposed) return
+          await sessions.refresh()
+          if (!disposed) {
+            completed = target
+            succeeded = true
+          }
+        } catch {
+          // Keep the request pending for a later poll or connection reset.
+        } finally {
+          refreshing = false
+          if (succeeded && !disposed && requested !== completed) void refreshSessions()
+        }
+      }
+
+      function requestRefresh() {
+        if (disposed) return
+        requested += 1
+        void refreshSessions()
+      }
+
+      function schedulePoll() {
+        if (disposed) return
+        if (timer !== null) clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = null
+          void poll()
+        }, 5000)
+      }
+
+      async function poll() {
+        if (disposed || polling) return
+        polling = true
+        const controller = new AbortController()
+        pollController = controller
+        pollTimeout = setTimeout(() => controller.abort(), 10000)
+        try {
+          const state = await apiFetch('api/simple-sync/refresh-state', { signal: controller.signal })
+          if (disposed || controller.signal.aborted || typeof state?.instanceId !== 'string' || !state.instanceId ||
+            !Number.isSafeInteger(state.revision) || state.revision < 0 ||
+            typeof state.running !== 'boolean') return
+          if (!state.running) {
+            const changed = observed !== null &&
+              (observed.instanceId !== state.instanceId || observed.revision !== state.revision)
+            if (changed || (observed === null && state.revision > 0)) requestRefresh()
+            observed = { instanceId: state.instanceId, revision: state.revision }
+            void refreshSessions()
+          }
+        } catch {
+          // Do not advance the observed revision on network or response errors.
+        } finally {
+          clearTimeout(pollTimeout)
+          pollTimeout = null
+          pollController = null
+          polling = false
+          if (repoll && !disposed) {
+            repoll = false
+            void poll()
+          } else {
+            schedulePoll()
+          }
+        }
+      }
+
+      function pollSoon() {
+        if (disposed) return
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (polling) {
+          repoll = true
+          pollController?.abort()
+        } else {
+          void poll()
+        }
+      }
+
+      const stopReset = typeof ctx.on === 'function'
+        ? ctx.on('connection/reset', () => {
+          requestRefresh()
+          pollSoon()
+        })
+        : null
+      const onVisibility = () => {
+        if (document.visibilityState === 'visible') pollSoon()
+      }
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+      void poll()
+
+      return () => {
+        disposed = true
+        pollController?.abort()
+        if (timer !== null) clearTimeout(timer)
+        if (pollTimeout !== null) clearTimeout(pollTimeout)
+        if (typeof stopReset === 'function') stopReset()
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+      }
     }
 
     // ---- Shared Client Store (syncs Sidebar + Settings Page) ---------------
@@ -4406,6 +4536,8 @@ window.__ModuleLoader__.load({
       ctx.effect(() => () => {
         store.dispose()
       }, 'dsh-simple-sync: store cleanup')
+
+      ctx.effect(() => observeSessionRefresh(ctx), 'dsh-simple-sync: session refresh')
 
       // Slot 1a: Settings section page
       ctx.slots.inject('settings.section', () => ctx.slots.register({

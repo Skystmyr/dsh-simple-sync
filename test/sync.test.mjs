@@ -829,7 +829,7 @@ test('e2e webdav: workspace structural merge preserves sessions/archives/unmappe
 })
 
 // ---- Test 7: Session projection cache rebuild, live sidebar events, and backfill ----
-test('collector: applySessionWrite/Delete rebuilds & invalidates storageDomain projcache, emits live events, and backfills missing caches', async () => {
+test('collector: rebuilds projection caches and preserves them when session deletion cannot be authorized', async () => {
   const tmp = await mkTempDir('ssync-projcache-')
   try {
     const dev = await setupFakeDevice(tmp, 'projA')
@@ -975,11 +975,13 @@ test('collector: applySessionWrite/Delete rebuilds & invalidates storageDomain p
     assert.equal(rebuiltCount, 1)
     assert.equal(memCache.get(missingSid)?.rows?.sessionListMetadata?.val?.lastPromptAt, updatedLastPromptAt + 9000)
 
-    // 3) Delete session -> removes both memory + disk projcache and emits api-session/removed
+    // 3) A test context with no deletion lock or remote tombstone must not
+    // delete the session, invalidate its cache, or claim it was removed.
     const delRes = await applyRemoteDelete(env, fakeCtx, {}, relPath, { trashRoot: null })
-    assert.equal(delRes.deleted, true)
-    assert.equal(memCache.has(staleSid), false)
-    assert.ok(emittedEvents.some((e) => e.event === 'api-session/removed' && e.args[0] === staleSid))
+    assert.equal(delRes.deleted, false)
+    assert.equal(delRes.skipped, true)
+    assert.equal(memCache.has(staleSid), true)
+    assert.equal(emittedEvents.some((e) => e.event === 'api-session/removed' && e.args[0] === staleSid), false)
   } finally {
     await fs.rm(tmp, { recursive: true, force: true })
   }

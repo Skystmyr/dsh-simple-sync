@@ -29,6 +29,7 @@ import {
 } from './modules/collector.js'
 import { detectDshRuntimeCapabilities } from './compat/workspace.js'
 import { detectSessionPersistenceBackend } from './compat/session.js'
+import { reconcileDeletedSessionReferences } from './compat/session-sync.js'
 
 const CRED_KEY_WEBDAV = 'simple-sync/webdav'
 const CRED_KEY_GIT = 'simple-sync/git'
@@ -135,6 +136,8 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
   let running = false
   let activeAbortController = null
   let stopRequested = false
+  const instanceId = crypto.randomUUID()
+  let refreshRevision = 0
   let progress = {
     running: false,
     backend: null,
@@ -321,8 +324,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
     }
 
     const startedAt = Date.now()
-    const cfg = await loadConfig()
-    const backend = options.backend || cfg.activeBackend || 'webdav'
+    let backend = options.backend || null
     const mode = options.mode || 'incremental'
     const dryRun = Boolean(options.dryRun)
     const bypassCircuitBreaker = Boolean(options.bypassCircuitBreaker)
@@ -344,6 +346,9 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
     }
 
     try {
+      const cfg = await loadConfig()
+      backend = options.backend || cfg.activeBackend || 'webdav'
+      progress = { ...progress, backend }
       const { adapter } = await buildAdapter(backend)
       if (typeof adapter.setSignal === 'function') {
         adapter.setSignal(signal)
@@ -403,10 +408,12 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
         }
       }
       const downloadedSessions = []
+      let deletionPolicy = null
+      let sessionDeletionTail = Promise.resolve()
       let effectiveCfg = cfg
 
       const sessionBackend = detectSessionPersistenceBackend(env, ctx)
-      const sessionFileSyncBlocked = !sessionBackend.supportsFileSync
+      const sessionFileSyncBlocked = !sessionBackend.supportsFileSync || cfg.modules?.sessions === false
 
       const engineResult = await runSyncEngine({
         adapter,
@@ -558,14 +565,26 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           }
           return res
         },
-        applyLocalDelete: async (relPath) => {
-          const res = await applyRemoteDelete(env, ctx, effectiveCfg, relPath, {
+        applyLocalDelete: async (relPath, { sessionDeletionPolicy } = {}) => {
+          const perform = () => applyRemoteDelete(env, ctx, effectiveCfg, relPath, {
             trashRoot: env.trashDir,
+            sessionDeletionPolicy,
           })
+          let res
+          if (relPath.startsWith('sessions/')) {
+            // Hold the ordering through the reservation and backup. Different
+            // paths may refer to the same logical session.
+            const current = sessionDeletionTail.then(perform)
+            sessionDeletionTail = current.catch(() => {})
+            res = await current
+          } else {
+            res = await perform()
+          }
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
           return res
         },
-        postSync: async () => {
+        postSync: async ({ sessionDeletionPolicy }) => {
+          if (!sessionFileSyncBlocked) deletionPolicy = sessionDeletionPolicy
           const shouldRun =
             Boolean(pendingWorkspaceState) ||
             downloadedSessions.length > 0 ||
@@ -602,6 +621,13 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           }
         },
       })
+
+      // Only a completed, committed run may reconcile historical dangling
+      // references. A failed or interrupted run leaves them for a retry.
+      if (!dryRun && engineResult.ok && deletionPolicy) {
+        const cleaned = await reconcileDeletedSessionReferences(env, ctx, deletionPolicy)
+        if (cleaned.warnings.length) applyWarnings.push(...cleaned.warnings)
+      }
 
       if (!dryRun && engineResult.baseline) {
         await ensureDir(env.dataRoot)
@@ -653,6 +679,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       running = false
       stopRequested = false
       activeAbortController = null
+      if (!dryRun) refreshRevision++
       progress = {
         running: false,
         backend: null,
@@ -720,6 +747,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
       storageVersion: caps.storageVersion,
       sessionBackend: sessionPersistence.kind,
       sessionSupportsFileSync: sessionPersistence.supportsFileSync,
+      sessionSupportsDelete: sessionPersistence.supportsDelete,
       capabilities: caps.capabilities,
     }
     return {
@@ -770,6 +798,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
     testConnection,
     runSync,
     stopSync,
+    getRefreshState: () => ({ instanceId, revision: refreshRevision, running }),
     getState,
     getTrash,
     restoreTrash,

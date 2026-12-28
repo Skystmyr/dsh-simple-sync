@@ -1129,9 +1129,9 @@ test('6. archived session attaches before archive, standalone stays unattached o
   }
 })
 
-// ---- Test 7: SQLite persistence guard & DSH 0.4 deleteSession --------------
+// ---- Test 7: SQLite persistence guard & safe deletion compatibility -------
 
-test('7. SQLite session persistence guard & DSH 0.4 workspaceRegistry.deleteSession with trash backup', async () => {
+test('7. SQLite persistence guard and deletion without a reservation is skipped', async () => {
   const tmp = await mkTempDir('ssync-dsh04-sess-')
   const davRoot = path.join(tmp, 'dav-root')
   await fs.mkdir(davRoot, { recursive: true })
@@ -1208,7 +1208,8 @@ test('7. SQLite session persistence guard & DSH 0.4 workspaceRegistry.deleteSess
     const remoteSessionsDir = path.join(davRoot, 'dsh-sync', 'files', 'sessions')
     assert.equal(fsSync.existsSync(remoteSessionsDir), true)
 
-    // 7b) DSH 0.4 deleteSession + trash backup
+    // 7b) A legacy-looking mock with no reservation must not use the registry
+    // method or bypass it with unlink. The reserved path is covered separately.
     const wsRegDel = createMockDsh04WorkspaceRegistry({
       initialWorkspaces: [{ id: 'ws-del', title: 'Del', defaultEnvironmentId: 'env-del', sessionIds: ['sess-to-del'] }],
       initialEnvironments: { 'env-del': { resources: [{ kind: 'dir', path: devA.wsDir }] } },
@@ -1227,20 +1228,51 @@ test('7. SQLite session persistence guard & DSH 0.4 workspaceRegistry.deleteSess
     const trashRoot = path.join(tmp, 'trash-del')
     const relDelPath = `sessions/${encA}/sess-to-del/session.v4.jsonl`
     const delRes = await applyRemoteDelete(devA.env, delCtx, {}, relDelPath, { trashRoot })
-    assert.equal(delRes.deleted, true)
-    assert.deepEqual(wsRegDel._debug.deleteSessionCalls, ['sess-to-del'])
-
-    // Verify trash backup exists
-    const trashMetaPath = path.join(trashRoot, 'index.json')
-    assert.equal(fsSync.existsSync(trashMetaPath), true)
-    const trashIndex = JSON.parse(await fs.readFile(trashMetaPath, 'utf8'))
-    assert.ok(
-      Array.isArray(trashIndex?.entries) &&
-        trashIndex.entries.some((e) => e.relPath === relDelPath && e.reason === 'deleted'),
-      `Expected deleted session backed up in trash, got: ${JSON.stringify(trashIndex)}`,
-    )
+    assert.equal(delRes.deleted, false)
+    assert.equal(delRes.skipped, true)
+    assert.deepEqual(wsRegDel._debug.deleteSessionCalls, [])
+    assert.equal(fsSync.existsSync(delFile), true)
   } finally {
     await davServer.stop()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('disabling session sync preserves remote sessions and their baseline', async () => {
+  const tmp = await mkTempDir('ssync-disabled-sessions-')
+  const davRoot = path.join(tmp, 'dav-root')
+  await fs.mkdir(davRoot, { recursive: true })
+  const server = createMockWebDavServer(davRoot)
+  const url = await server.start()
+  try {
+    const dev = await setupFakeDevice(tmp, 'disabled')
+    const encoded = encodeSessionCwd(dev.wsDir)
+    const file = path.join(dev.dshHome, 'sessions', encoded, 'session-keep', 'session.v4.jsonl')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, 'session log\n')
+    const manager = createSyncManager({
+      ctx: makeMockCtx({ sessionPersistence: { persistenceId: '["jsonl","/tmp/sessions"]' } }),
+      envOverrides: dev.envOverrides,
+    })
+    await manager.saveCredentials({ webdavPassword: 'testpass' })
+    await manager.saveConfig({
+      activeBackend: 'webdav',
+      webdav: { url, remotePath: 'dsh-sync', username: 'testuser', proxy: { mode: 'direct' } },
+      modules: { plugins: false, workspaces: false, sessions: true, skills: false, config: false, pluginData: false },
+    })
+    const first = await manager.runSync({ mode: 'incremental' })
+    assert.equal(first.ok, true)
+    assert.equal(first.stats.uploaded, 1)
+    await manager.saveConfig({ modules: { sessions: false } })
+    const disabled = await manager.runSync({ mode: 'incremental' })
+    assert.equal(disabled.ok, true)
+    assert.equal(disabled.stats.deletedRemote, 0)
+    const manifest = JSON.parse(await fs.readFile(path.join(davRoot, 'dsh-sync', 'manifest.json'), 'utf8'))
+    const sessionEntries = Object.entries(manifest.files).filter(([key]) => key.includes('/session-keep/'))
+    assert.equal(sessionEntries.length, 1)
+    assert.equal(sessionEntries[0][1].deleted, false)
+  } finally {
+    await server.stop()
     await fs.rm(tmp, { recursive: true, force: true })
   }
 })
