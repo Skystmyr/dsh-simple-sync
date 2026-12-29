@@ -630,6 +630,7 @@ export async function runSyncEngine({
           sha256: downloadedHash,
           size: buf.length,
           trashRoot,
+          sessionDeletionPolicy,
         })
         if (applyRes?.skipped) {
           stats.skipped++
@@ -664,6 +665,7 @@ export async function runSyncEngine({
           remoteMtimeMs: R?.mtimeMs || 0,
           reason: action.reason,
           trashRoot,
+          sessionDeletionPolicy,
         })
         const mergedBuf = mergeRes?.mergedBuffer
         if (!mergedBuf) {
@@ -681,6 +683,7 @@ export async function runSyncEngine({
               sha256: mergedHash,
               size: mergedBuf.length,
               trashRoot,
+              sessionDeletionPolicy,
             })
           }
 

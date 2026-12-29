@@ -1486,6 +1486,7 @@ export async function applyRemoteWrite(env, ctx, cfg, relPath, buffer, options =
     deferSessionMembership = false,
     prevKnownWorkspaces = null,
     bypassCircuitBreaker = false,
+    deletedSessionIds = null,
   } = options
 
   if (norm === 'meta/plugins.json') {
@@ -1497,6 +1498,7 @@ export async function applyRemoteWrite(env, ctx, cfg, relPath, buffer, options =
       deferSessionMembership,
       prevKnownWorkspaces,
       bypassCircuitBreaker,
+      deletedSessionIds,
     })
   }
   if (norm === 'meta/schedules.json') {

@@ -439,7 +439,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           return false
         },
         canMergePath: (relPath) => relPath === 'meta/workspaces.json' || relPath === 'meta/schedules.json',
-        mergeItem: async (relPath, { localBuffer, remoteBuffer, localMtimeMs, remoteMtimeMs, reason }) => {
+        mergeItem: async (relPath, { localBuffer, remoteBuffer, localMtimeMs, remoteMtimeMs, reason, sessionDeletionPolicy }) => {
           if (relPath === 'meta/schedules.json') {
             const localObj = localBuffer ? JSON.parse(localBuffer.toString('utf8')) : null
             const remoteObj = remoteBuffer ? JSON.parse(remoteBuffer.toString('utf8')) : null
@@ -459,6 +459,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
           if (relPath !== 'meta/workspaces.json') return null
           const localObj = localBuffer ? JSON.parse(localBuffer.toString('utf8')) : null
           const remoteObj = remoteBuffer ? JSON.parse(remoteBuffer.toString('utf8')) : null
+          const deletedSessionIds = sessionFileSyncBlocked ? null : sessionDeletionPolicy?.deletedSessionIds || null
           const merged = mergeWorkspacesPayloads(localObj, remoteObj, {
             reason,
             localMtimeMs,
@@ -466,23 +467,30 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             env,
             pathMappings: effectiveCfg?.pathMappings || {},
             syncWorkspaceDeletions: effectiveCfg?.syncWorkspaceDeletions !== false,
+            deletedSessionIds,
           })
           if (!merged) return null
           latestDeletedWorkspaces = merged.deletedWorkspaces || {}
           const mergedBuffer = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8')
           // On local-modified (remote unchanged), only re-apply locally if merged actually added
-          // sessions or environment resources into an existing local workspace; otherwise we only
-          // preserved unmapped remote workspaces or propagated tombstones for the upload.
+          // sessions or environment resources into an existing local workspace, or converged a split syncId;
+          // otherwise we only preserved unmapped remote workspaces or propagated tombstones for the upload.
           let shouldApplyLocal = true
           if (reason === 'local-modified' && localObj) {
             const localByIdentity = new Map()
             const localByPath = new Map()
             for (const lw of Array.isArray(localObj.workspaces) ? localObj.workspaces : []) {
               const info = {
+                syncId: String(lw.syncId || '').trim(),
                 sessions: new Set(Array.isArray(lw.sessionIds) ? lw.sessionIds : []),
                 resourcesCount: Array.isArray(lw.environment?.resources) ? lw.environment.resources.length : 0,
               }
               if (lw.syncId) localByIdentity.set(`sync:${lw.syncId}`, info)
+              if (Array.isArray(lw.syncIdAliases)) {
+                for (const alias of lw.syncIdAliases) {
+                  if (alias) localByIdentity.set(`sync:${alias}`, info)
+                }
+              }
               if (lw.id) localByIdentity.set(`id:${lw.id}`, info)
               const k = String(lw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
               if (k) {
@@ -495,8 +503,18 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             for (const mw of Array.isArray(merged.workspaces) ? merged.workspaces : []) {
               let match =
                 (mw.syncId && localByIdentity.get(`sync:${mw.syncId}`)) ||
-                (mw.id && localByIdentity.get(`id:${mw.id}`)) ||
                 null
+              if (!match && Array.isArray(mw.syncIdAliases)) {
+                for (const alias of mw.syncIdAliases) {
+                  if (alias && localByIdentity.has(`sync:${alias}`)) {
+                    match = localByIdentity.get(`sync:${alias}`)
+                    break
+                  }
+                }
+              }
+              if (!match && mw.id) {
+                match = localByIdentity.get(`id:${mw.id}`) || null
+              }
               if (!match) {
                 const k = String(mw.portablePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
                 const list = k ? localByPath.get(k) : null
@@ -505,7 +523,8 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
               if (!match) continue
               const hasNewSessions = (Array.isArray(mw.sessionIds) ? mw.sessionIds : []).some((sid) => !match.sessions.has(sid))
               const mergedResCount = Array.isArray(mw.environment?.resources) ? mw.environment.resources.length : 0
-              if (hasNewSessions || mergedResCount > match.resourcesCount) {
+              const syncIdConverged = Boolean(mw.syncId && match.syncId && mw.syncId !== match.syncId)
+              if (hasNewSessions || mergedResCount > match.resourcesCount || syncIdConverged) {
                 shouldApplyLocal = true
                 break
               }
@@ -540,6 +559,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             deferSessionMembership: true,
             bypassCircuitBreaker,
             prevKnownWorkspaces: baseline?.entries?.['meta/workspaces.json']?.knownWorkspaces || null,
+            deletedSessionIds: sessionFileSyncBlocked ? null : meta?.sessionDeletionPolicy?.deletedSessionIds || null,
           })
           if (res?.warnings?.length) applyWarnings.push(...res.warnings)
           if (res?.updatedPathMappings) {
@@ -596,6 +616,7 @@ export function createSyncManager({ ctx = null, envOverrides = {}, fallbackSecre
             downloadedSessions,
             deletedWorkspaces: latestDeletedWorkspaces,
             bypassCircuitBreaker,
+            deletedSessionIds: sessionFileSyncBlocked ? null : sessionDeletionPolicy?.deletedSessionIds || null,
           })
           const baselineUpdates = {}
           if (postRes?.sessionBaselineUpdates && typeof postRes.sessionBaselineUpdates === 'object') {

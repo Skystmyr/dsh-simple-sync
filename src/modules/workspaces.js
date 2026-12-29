@@ -22,6 +22,7 @@ import {
   findIdentityByRemoteWorkspaceId,
   findIdentityBySyncId,
   loadIdentityMap,
+  rebindWorkspaceSyncId,
   saveIdentityMap,
 } from './identities.js'
 
@@ -607,6 +608,173 @@ export async function collectWorkspacesPayload(env, ctx, cfg, options = {}) {
   }
 }
 
+// ---- Split-Twin Detection & Consolidation Helpers --------------------------
+
+function toDeletedSessionIdSet(deletedSessionIds) {
+  const out = new Set()
+  if (!deletedSessionIds) return out
+  const iter = deletedSessionIds instanceof Set || Array.isArray(deletedSessionIds) ? deletedSessionIds : []
+  for (const sid of iter) {
+    const clean = String(sid || '').trim()
+    if (clean) out.add(clean)
+  }
+  return out
+}
+
+function getWorkspaceSyncIds(ws) {
+  if (!ws || typeof ws !== 'object') return []
+  const out = []
+  const seen = new Set()
+  const primary = String(ws.syncId || '').trim()
+  if (primary) {
+    seen.add(primary)
+    out.push(primary)
+  }
+  if (Array.isArray(ws.syncIdAliases)) {
+    for (const alias of ws.syncIdAliases) {
+      const s = String(alias || '').trim()
+      if (!s || seen.has(s)) continue
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  return out
+}
+
+function chooseCanonicalSyncId(aSyncId, bSyncId) {
+  const a = String(aSyncId || '').trim()
+  const b = String(bSyncId || '').trim()
+  if (!a) return b
+  if (!b) return a
+  return a <= b ? a : b
+}
+
+function mergeSyncIdAliases(existing, incoming, canonicalSyncId) {
+  const canonical = String(canonicalSyncId || '').trim()
+  const all = dedupeStrings([...getWorkspaceSyncIds(existing), ...getWorkspaceSyncIds(incoming)])
+    .filter((sid) => sid && sid !== canonical)
+    .sort((a, b) => a.localeCompare(b))
+  return all
+}
+
+function hasSharedNonBackgroundSession(listA, listB) {
+  if (!Array.isArray(listA) || !Array.isArray(listB) || listA.length === 0 || listB.length === 0) {
+    return false
+  }
+  const setA = new Set()
+  for (const sid of listA) {
+    const s = String(sid || '').trim()
+    if (s && !isBackgroundSessionId(s)) setA.add(s)
+  }
+  if (setA.size === 0) return false
+  for (const sid of listB) {
+    const s = String(sid || '').trim()
+    if (s && !isBackgroundSessionId(s) && setA.has(s)) return true
+  }
+  return false
+}
+
+/**
+ * Determine whether two workspace entries sharing the same directory are
+ * split twins of the SAME logical workspace (e.g. two devices independently
+ * generated distinct syncIds during v1->v2 migration) rather than two
+ * intentionally separate same-directory workspaces.
+ */
+export function areSplitTwinWorkspaces(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const pA = normWsPathKey(a.portablePath)
+  const pB = normWsPathKey(b.portablePath)
+  if (!pA || !pB || pA !== pB) return false
+
+  // 1) Overlapping syncId / syncIdAliases
+  const sidsA = getWorkspaceSyncIds(a)
+  const sidsB = getWorkspaceSyncIds(b)
+  if (sidsA.length > 0 && sidsB.length > 0) {
+    const setA = new Set(sidsA)
+    if (sidsB.some((s) => setA.has(s))) return true
+  }
+
+  // 2) Same DSH workspace UUID at the same directory -> impossible for two distinct workspaces
+  const idA = String(a.id || '').trim()
+  const idB = String(b.id || '').trim()
+  if (idA && idB && idA === idB) return true
+
+  // 3) Same title (or missing on one side) PLUS strong lineage proof:
+  //    - at least one shared non-background sessionId (a session belongs to at most one workspace in DSH), OR
+  //    - identical millisecond createdAtMs (> 0)
+  const titleA = String(a.title || '').trim().toLowerCase()
+  const titleB = String(b.title || '').trim().toLowerCase()
+  const titlesCompatible = !titleA || !titleB || titleA === titleB
+  if (!titlesCompatible) return false
+
+  if (hasSharedNonBackgroundSession(a.sessionIds, b.sessionIds)) return true
+
+  const createdA = parseTimestampMs(a.createdAtMs || a.createdAt)
+  const createdB = parseTimestampMs(b.createdAtMs || b.createdAt)
+  if (createdA > 0 && createdB > 0 && createdA === createdB) return true
+
+  return false
+}
+
+function consolidateSplitTwinWorkspaces(rawList = []) {
+  const out = []
+  for (const raw of Array.isArray(rawList) ? rawList : []) {
+    if (!raw || typeof raw !== 'object') continue
+    const incomingEnv = raw.environment ? normalizeWorkspaceEnvironment(raw.environment, raw.portablePath) : null
+    const incomingSyncId = String(raw.syncId || '').trim()
+    const incomingCreatedMs = parseTimestampMs(raw.createdAtMs || raw.createdAt)
+    const incomingRemoteRef = {
+      remoteWorkspaceId: String(raw.id || '').trim(),
+      remoteEnvironmentId: String(raw.environment?.id || '').trim(),
+    }
+
+    const existing = out.find((cand) => areSplitTwinWorkspaces(raw, cand))
+    if (!existing) {
+      const aliases = mergeSyncIdAliases(null, raw, incomingSyncId)
+      const entry = {
+        ...(incomingSyncId ? { syncId: incomingSyncId } : {}),
+        ...(aliases.length > 0 ? { syncIdAliases: aliases } : {}),
+        id: raw.id || '',
+        title: raw.title || '',
+        portablePath: raw.portablePath || '',
+        ...(incomingEnv ? { environment: incomingEnv } : {}),
+        sessionIds: dedupeStrings(raw.sessionIds),
+        ...(incomingCreatedMs > 0 ? { createdAtMs: incomingCreatedMs } : {}),
+        _absorbedRemotes:
+          incomingRemoteRef.remoteWorkspaceId || incomingRemoteRef.remoteEnvironmentId
+            ? [incomingRemoteRef]
+            : [],
+      }
+      out.push(entry)
+      continue
+    }
+
+    const canonical = chooseCanonicalSyncId(existing.syncId, incomingSyncId)
+    const aliases = mergeSyncIdAliases(existing, raw, canonical)
+    if (canonical) existing.syncId = canonical
+    if (aliases.length > 0) existing.syncIdAliases = aliases
+    else delete existing.syncIdAliases
+
+    if (!existing.id && raw.id) existing.id = raw.id
+    if (!existing.title && raw.title) existing.title = raw.title
+    if (!existing.portablePath && raw.portablePath) existing.portablePath = raw.portablePath
+    if (existing.environment || incomingEnv) {
+      existing.environment = mergeWorkspaceEnvironments(existing.environment, incomingEnv, {
+        preferIncoming: false,
+        isLocalOnlyEdit: false,
+      })
+    }
+    const prevCreatedMs = parseTimestampMs(existing.createdAtMs)
+    const bestCreatedMs = Math.max(prevCreatedMs, incomingCreatedMs)
+    if (bestCreatedMs > 0) existing.createdAtMs = bestCreatedMs
+    existing.sessionIds = dedupeStrings([...existing.sessionIds, ...dedupeStrings(raw.sessionIds)])
+    if (incomingRemoteRef.remoteWorkspaceId || incomingRemoteRef.remoteEnvironmentId) {
+      existing._absorbedRemotes.push(incomingRemoteRef)
+    }
+  }
+  return out
+}
+
 // ---- Structural Merge (v1 & v2 compatible, Identity-first) -----------------
 
 export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {}) {
@@ -617,6 +785,7 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     env = {},
     pathMappings = {},
     syncWorkspaceDeletions = true,
+    deletedSessionIds = null,
   } = options
 
   const localObj = localPayload && typeof localPayload === 'object' ? localPayload : null
@@ -625,6 +794,7 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
   if (!remoteObj) return localObj
   if (!localObj) return remoteObj
 
+  const deletedSessionSet = toDeletedSessionIdSet(deletedSessionIds)
   const isLocalOnlyEdit = reason === 'local-modified'
   const localWsList = Array.isArray(localObj.workspaces) ? localObj.workspaces : []
   const remoteWsList = Array.isArray(remoteObj.workspaces) ? remoteObj.workspaces : []
@@ -646,9 +816,15 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
   const byId = new Map()
   const byPathKeyList = new Map()
 
+  const indexSyncIdsForEntry = (entry) => {
+    for (const sid of getWorkspaceSyncIds(entry)) {
+      bySyncId.set(sid, entry)
+    }
+  }
+
   const registerEntry = (entry) => {
     mergedWorkspaces.push(entry)
-    if (entry.syncId) bySyncId.set(entry.syncId, entry)
+    indexSyncIdsForEntry(entry)
     if (entry.id) {
       const idList = byId.get(entry.id) || []
       idList.push(entry)
@@ -663,21 +839,36 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
   }
 
   const findExistingMatch = (ws, { allowCrossSidePathMatch = true, originSide = '' } = {}) => {
+    const wsSyncIds = getWorkspaceSyncIds(ws)
     const wsSyncId = String(ws.syncId || '').trim()
     const wsId = String(ws.id || '').trim()
     const pKey = normWsPathKey(ws.portablePath)
 
-    // 1) Same syncId (highest priority)
-    if (wsSyncId && bySyncId.has(wsSyncId)) {
-      return bySyncId.get(wsSyncId)
+    // 1) Same syncId or known alias (highest priority)
+    for (const sid of wsSyncIds) {
+      if (bySyncId.has(sid)) {
+        return bySyncId.get(sid)
+      }
     }
 
-    // 2) Same id (only if no conflicting non-empty syncId)
+    // 2) Same id (allow when no conflicting syncId OR proven split twin at same path)
     if (wsId && byId.has(wsId)) {
       const candidates = byId.get(wsId)
       for (const cand of candidates) {
-        if (wsSyncId && cand.syncId && wsSyncId !== cand.syncId) continue
+        if (wsSyncId && cand.syncId && wsSyncId !== cand.syncId && !areSplitTwinWorkspaces(ws, cand)) {
+          continue
+        }
         return cand
+      }
+    }
+
+    // 2.5) Proven split-twin workspace at the same directory (same id, shared session lineage, or identical createdAtMs)
+    if (pKey) {
+      const pathCands = byPathKeyList.get(pKey) || []
+      for (const cand of pathCands) {
+        if (areSplitTwinWorkspaces(ws, cand)) {
+          return cand
+        }
       }
     }
 
@@ -711,8 +902,10 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     const incomingEnv = ws.environment ? normalizeWorkspaceEnvironment(ws.environment, ws.portablePath) : null
 
     if (!existing) {
+      const initAliases = mergeSyncIdAliases(null, ws, incomingSyncId)
       const entry = {
         ...(incomingSyncId ? { syncId: incomingSyncId } : {}),
+        ...(initAliases.length > 0 ? { syncIdAliases: initAliases } : {}),
         id: ws.id || '',
         title: ws.title || '',
         portablePath: ws.portablePath || '',
@@ -733,10 +926,18 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
       if (!existing.portablePath && ws.portablePath) existing.portablePath = ws.portablePath
     }
 
-    if (!existing.syncId && incomingSyncId) {
-      existing.syncId = incomingSyncId
-      bySyncId.set(existing.syncId, existing)
+    // Converge syncId deterministically when split twins merge, preserving absorbed syncId(s) in syncIdAliases
+    const canonicalSyncId = chooseCanonicalSyncId(existing.syncId, incomingSyncId)
+    const mergedAliases = mergeSyncIdAliases(existing, ws, canonicalSyncId)
+    if (canonicalSyncId) {
+      existing.syncId = canonicalSyncId
     }
+    if (mergedAliases.length > 0) {
+      existing.syncIdAliases = mergedAliases
+    } else {
+      delete existing.syncIdAliases
+    }
+    indexSyncIdsForEntry(existing)
 
     if (!existing.id && ws.id) {
       existing.id = ws.id
@@ -815,9 +1016,15 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     }
   }
 
-  // Strip internal _originSide markers
+  // Strip internal _originSide markers and prune confirmed-deleted session references
   for (const ws of mergedWorkspaces) {
     delete ws._originSide
+    if (Array.isArray(ws.syncIdAliases) && ws.syncIdAliases.length === 0) {
+      delete ws.syncIdAliases
+    }
+    if (deletedSessionSet.size > 0 && Array.isArray(ws.sessionIds) && ws.sessionIds.length > 0) {
+      ws.sessionIds = ws.sessionIds.filter((sid) => !deletedSessionSet.has(sid))
+    }
   }
 
   // Resolve tombstones against alive workspaces
@@ -863,11 +1070,15 @@ export function mergeWorkspacesPayloads(localPayload, remotePayload, options = {
     ])
   }
 
+  if (deletedSessionSet.size > 0) {
+    mergedArchived = mergedArchived.filter((sid) => !deletedSessionSet.has(sid))
+  }
+
   const archivedSet = new Set(mergedArchived)
   const mergedPinned = dedupeStrings([
     ...(Array.isArray(localObj.pinnedSessionIds) ? localObj.pinnedSessionIds : []),
     ...(isLocalOnlyEdit ? [] : Array.isArray(remoteObj.pinnedSessionIds) ? remoteObj.pinnedSessionIds : []),
-  ]).filter((sid) => !archivedSet.has(sid))
+  ]).filter((sid) => !archivedSet.has(sid) && !deletedSessionSet.has(sid))
 
   const mergedWorkspaceIds = dedupeStrings(finalWorkspaces.map((w) => w.id).filter(Boolean))
   const finalDeleted = normalizeDeletedWorkspacesMap(mergedDeleted)
@@ -893,13 +1104,25 @@ export async function applyWorkspaceSessionMembership(
   pendingState,
   downloadedSessions = [],
   warnings = [],
+  options = {},
 ) {
   const wsReg = getService(ctx, 'workspaceRegistry')
   const mappedWorkspaceSessions = Array.isArray(pendingState?.mappedWorkspaceSessions)
     ? pendingState.mappedWorkspaceSessions
     : []
-  const remoteArchived = new Set(Array.isArray(pendingState?.remoteArchived) ? pendingState.remoteArchived : [])
-  const remotePinned = new Set(Array.isArray(pendingState?.remotePinned) ? pendingState.remotePinned : [])
+  const deletedSessionSet = toDeletedSessionIdSet(
+    options?.deletedSessionIds ?? pendingState?.deletedSessionIds ?? null,
+  )
+  const remoteArchived = new Set(
+    (Array.isArray(pendingState?.remoteArchived) ? pendingState.remoteArchived : []).filter(
+      (sid) => !deletedSessionSet.has(sid),
+    ),
+  )
+  const remotePinned = new Set(
+    (Array.isArray(pendingState?.remotePinned) ? pendingState.remotePinned : []).filter(
+      (sid) => !deletedSessionSet.has(sid),
+    ),
+  )
   const remoteStandalone = new Set(
     Array.isArray(pendingState?.remoteStandaloneSessionIds) ? pendingState.remoteStandaloneSessionIds : [],
   )
@@ -952,14 +1175,14 @@ export async function applyWorkspaceSessionMembership(
       // Iterate in reverse because DSH's WorkspaceEntity.attachSession prepends to sessionIds
       for (let idx = entry.sessionIds.length - 1; idx >= 0; idx--) {
         const sid = entry.sessionIds[idx]
-        if (!sid || curSet.has(sid) || isBackgroundSessionId(sid)) continue
+        if (!sid || curSet.has(sid) || isBackgroundSessionId(sid) || deletedSessionSet.has(sid)) continue
         try {
           await liveWs.attachSession(sid)
           curSet.add(sid)
           attachedAnywhere.add(sid)
         } catch (err) {
           const msg = formatErrorReason(err)
-          if (!/hold no such session|not found/i.test(msg) || sessionExistsOnDiskSync(env, sid)) {
+          if (!/holds?\s+no such session|not found/i.test(msg) || sessionExistsOnDiskSync(env, sid)) {
             warnings.push(`绑定会话 ${sid} 到工作区失败: ${msg}`)
           }
         }
@@ -975,6 +1198,7 @@ export async function applyWorkspaceSessionMembership(
         !sid ||
         !encWs ||
         isBackgroundSessionId(sid) ||
+        deletedSessionSet.has(sid) ||
         localArchivedNow.has(sid) ||
         attachedAnywhere.has(sid) ||
         remoteStandalone.has(sid)
@@ -988,8 +1212,11 @@ export async function applyWorkspaceSessionMembership(
       try {
         await liveWs.attachSession(sid)
         attachedAnywhere.add(sid)
-      } catch {
-        // Best-effort fallback attachment
+      } catch (err) {
+        const msg = formatErrorReason(err)
+        if (!/holds?\s+no such session|not found/i.test(msg) || sessionExistsOnDiskSync(env, sid)) {
+          warnings.push(`自动归组会话 ${sid} 到工作区失败: ${msg}`)
+        }
       }
     }
 
@@ -998,10 +1225,10 @@ export async function applyWorkspaceSessionMembership(
       const localPinned = new Set(localState.pinnedSessionIds || [])
       if (typeof wsReg.pinSession === 'function') {
         for (const sid of remotePinned) {
-          if (!localPinned.has(sid) && !remoteArchived.has(sid)) {
+          if (!localPinned.has(sid) && !remoteArchived.has(sid) && !deletedSessionSet.has(sid)) {
             await wsReg.pinSession(sid).catch((err) => {
               const msg = formatErrorReason(err)
-              if (!/hold no such session|not found/i.test(msg)) {
+              if (!/holds?\s+no such session|not found/i.test(msg)) {
                 warnings.push(`置顶会话 ${sid} 失败: ${msg}`)
               }
             })
@@ -1022,13 +1249,13 @@ export async function applyWorkspaceSessionMembership(
       const localArchived = new Set(localState.archivedSessionIds || [])
       if (typeof wsReg.archiveSession === 'function') {
         for (const sid of remoteArchived) {
-          if (localArchived.has(sid)) continue
+          if (localArchived.has(sid) || deletedSessionSet.has(sid)) continue
           if (cfg?.excludeBackgroundSessions === true && isBackgroundSessionId(sid) && !sessionExistsOnDiskSync(env, sid)) {
             continue
           }
           await wsReg.archiveSession(sid).catch((err) => {
             const msg = formatErrorReason(err)
-            if (/hold no such session|not found/i.test(msg) && (isBackgroundSessionId(sid) || !sessionExistsOnDiskSync(env, sid))) {
+            if (/holds?\s+no such session|not found/i.test(msg) && (isBackgroundSessionId(sid) || !sessionExistsOnDiskSync(env, sid))) {
               return
             }
             warnings.push(`归档会话 ${sid} 失败: ${msg}`)
@@ -1119,6 +1346,7 @@ export async function finalizeWorkspacesSync(env, ctx, cfg, options = {}) {
     downloadedSessions = [],
     deletedWorkspaces = null,
     bypassCircuitBreaker = false,
+    deletedSessionIds = null,
   } = options || {}
 
   const warnings = []
@@ -1207,7 +1435,9 @@ export async function finalizeWorkspacesSync(env, ctx, cfg, options = {}) {
 
   // 2) Apply workspace session membership, pins, and archives
   if (pendingWorkspaceState || dlList.length > 0) {
-    await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, dlList, warnings)
+    await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, dlList, warnings, {
+      deletedSessionIds,
+    })
   }
 
   // 3) Backfill missing session projection caches (DSH 0.3 / 0.4 compat)
@@ -1248,13 +1478,24 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
     prevKnownWorkspaces = null,
     bypassCircuitBreaker = false,
     remoteDeviceId = '',
+    deletedSessionIds = null,
   } = options || {}
 
   const warnings = []
   const unmappedWorkspaces = []
   const newPathMappings = {}
   const remote = JSON.parse(buffer.toString('utf8'))
-  const remoteWorkspaces = Array.isArray(remote?.workspaces) ? remote.workspaces : []
+  const deletedSessionSet = toDeletedSessionIdSet(deletedSessionIds)
+  const remoteWorkspaces = consolidateSplitTwinWorkspaces(
+    Array.isArray(remote?.workspaces) ? remote.workspaces : [],
+  )
+  if (deletedSessionSet.size > 0) {
+    for (const rws of remoteWorkspaces) {
+      if (Array.isArray(rws.sessionIds) && rws.sessionIds.length > 0) {
+        rws.sessionIds = rws.sessionIds.filter((sid) => !deletedSessionSet.has(sid))
+      }
+    }
+  }
   const remoteDeleted = normalizeDeletedWorkspacesMap(remote?.deletedWorkspaces)
   const autoCreateMissing = cfg?.autoCreateMissingWorkspaces !== false
   const syncDeletions = cfg?.syncWorkspaceDeletions !== false
@@ -1508,37 +1749,63 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
     const mappedOrderIds = []
     const mappedWorkspaceSessions = []
 
-    const findMatchingLocalWorkspace = (rws, localPath) => {
-      const rSyncId = String(rws?.syncId || '').trim()
-      const rId = String(rws?.id || '').trim()
+    const toLocalComparableEntry = (ws) => ({
+      syncId: ws?.id ? findIdentityByLocalWorkspaceId(identityMap, ws.id)?.syncId || '' : '',
+      id: ws?.id || '',
+      title: ws?.title || '',
+      portablePath: ws?.path ? toPortablePath(ws.path, env, cfg?.pathMappings) : '',
+      sessionIds: Array.isArray(ws?.sessionIds) ? ws.sessionIds : [],
+      createdAt: ws?.createdAt || null,
+    })
 
-      // Priority 1: syncId
-      if (rSyncId && currentBySyncId.has(rSyncId)) {
-        const cand = currentBySyncId.get(rSyncId)
-        if (cand && !claimedLocalIds.has(cand.id)) return cand
+    const findMatchingLocalWorkspace = (rws, localPath) => {
+      const rSyncIds = getWorkspaceSyncIds(rws)
+      const rSyncId = String(rws?.syncId || '').trim()
+      const candidateRemoteIds = dedupeStrings([
+        rws?.id,
+        ...(Array.isArray(rws?._absorbedRemotes) ? rws._absorbedRemotes.map((ar) => ar?.remoteWorkspaceId) : []),
+      ])
+
+      // Priority 1: syncId or known syncIdAliases
+      for (const sid of rSyncIds) {
+        if (currentBySyncId.has(sid)) {
+          const cand = currentBySyncId.get(sid)
+          if (cand && !claimedLocalIds.has(cand.id)) return cand
+        }
       }
 
       // Priority 2: exact local id or recorded remote->local identity mapping
-      if (rId) {
+      for (const rId of candidateRemoteIds) {
         const direct = currentById.get(rId)
         if (direct && !claimedLocalIds.has(direct.id)) {
           const directSyncId = findIdentityByLocalWorkspaceId(identityMap, direct.id)?.syncId || ''
-          if (!(rSyncId && directSyncId && rSyncId !== directSyncId)) return direct
+          if (
+            !(rSyncId && directSyncId && rSyncId !== directSyncId) ||
+            areSplitTwinWorkspaces(rws, toLocalComparableEntry(direct))
+          ) {
+            return direct
+          }
         }
         const byRemote = findIdentityByRemoteWorkspaceId(identityMap, rId)
         if (byRemote?.localWorkspaceId && !claimedLocalIds.has(byRemote.localWorkspaceId)) {
           const mappedWs = currentById.get(byRemote.localWorkspaceId)
-          if (mappedWs && !(rSyncId && byRemote.syncId && rSyncId !== byRemote.syncId)) {
+          if (
+            mappedWs &&
+            (!(rSyncId && byRemote.syncId && rSyncId !== byRemote.syncId) ||
+              areSplitTwinWorkspaces(rws, toLocalComparableEntry(mappedWs)))
+          ) {
             return mappedWs
           }
         }
       }
 
-      // Priority 3: unclaimed local workspace at same directory without conflicting syncId
+      // Priority 3: unclaimed local workspace at same directory without conflicting syncId (or proven split twin)
       const pathCands = (currentByPath.get(normCmp(localPath)) || []).filter((cand) => {
         if (!cand || claimedLocalIds.has(cand.id)) return false
         const candSyncId = findIdentityByLocalWorkspaceId(identityMap, cand.id)?.syncId || ''
-        if (rSyncId && candSyncId && rSyncId !== candSyncId) return false
+        if (rSyncId && candSyncId && rSyncId !== candSyncId) {
+          return areSplitTwinWorkspaces(rws, toLocalComparableEntry(cand))
+        }
         return true
       })
 
@@ -1645,15 +1912,22 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
         }
       }
 
-      // 4) Record cross-device identity mapping
+      // 4) Record cross-device identity mapping (and converge old alias syncId if split twins merged)
+      const prevLocalIdentity = findIdentityByLocalWorkspaceId(identityMap, targetWsId)
       const effectiveSyncId =
         String(rws.syncId || '').trim() ||
-        findIdentityByLocalWorkspaceId(identityMap, targetWsId)?.syncId ||
+        prevLocalIdentity?.syncId ||
         ensureLocalWorkspaceSyncId(identityMap, {
           id: targetWsId,
           path: mapped.localPath,
           defaultEnvironmentId: targetEnvId,
         })
+
+      if (prevLocalIdentity?.syncId && prevLocalIdentity.syncId !== effectiveSyncId) {
+        rebindWorkspaceSyncId(identityMap, prevLocalIdentity.syncId, effectiveSyncId)
+        currentBySyncId.delete(prevLocalIdentity.syncId)
+        if (existing) currentBySyncId.set(effectiveSyncId, existing)
+      }
 
       bindWorkspaceIdentity(identityMap, {
         syncId: effectiveSyncId,
@@ -1664,6 +1938,33 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
         remoteEnvironmentId: String(rws.environment?.id || '').trim(),
         mainPath: mapped.localPath,
       })
+
+      for (const ar of Array.isArray(rws._absorbedRemotes) ? rws._absorbedRemotes : []) {
+        const absorbedEnvId = String(ar?.remoteEnvironmentId || '').trim()
+        const absorbedWsId = String(ar?.remoteWorkspaceId || '').trim()
+        if (absorbedEnvId && absorbedEnvId !== targetEnvId) {
+          bindWorkspaceIdentity(identityMap, {
+            syncId: effectiveSyncId,
+            localWorkspaceId: targetWsId,
+            localEnvironmentId: targetEnvId || '',
+            remoteDeviceId: '',
+            remoteWorkspaceId: '',
+            remoteEnvironmentId: absorbedEnvId,
+            mainPath: mapped.localPath,
+          })
+        }
+        if (absorbedWsId && absorbedWsId !== String(rws.id || '').trim()) {
+          bindWorkspaceIdentity(identityMap, {
+            syncId: effectiveSyncId,
+            localWorkspaceId: targetWsId,
+            localEnvironmentId: targetEnvId || '',
+            remoteDeviceId: '',
+            remoteWorkspaceId: absorbedWsId,
+            remoteEnvironmentId: absorbedEnvId,
+            mainPath: mapped.localPath,
+          })
+        }
+      }
 
       if (Array.isArray(rws.sessionIds) && rws.sessionIds.length > 0) {
         mappedWorkspaceSessions.push({
@@ -1690,12 +1991,15 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
       mappedWorkspaceSessions,
       remoteArchived: Array.isArray(remote?.archivedSessionIds) ? remote.archivedSessionIds : [],
       remotePinned: Array.isArray(remote?.pinnedSessionIds) ? remote.pinnedSessionIds : [],
+      deletedSessionIds: [...deletedSessionSet],
       remoteProtocolVersion: Number(remote?.protocol?.version || remote?.schemaVersion || 1),
       envIdMap: Object.fromEntries(buildEnvironmentIdRemapTable(identityMap)),
     }
 
     if (!deferSessionMembership) {
-      await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, [], warnings)
+      await applyWorkspaceSessionMembership(env, ctx, cfg, pendingWorkspaceState, [], warnings, {
+        deletedSessionIds: deletedSessionSet,
+      })
     }
 
     const updatedPathMappings =
@@ -1755,22 +2059,50 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
       newPathMappings[rws.portablePath] = mapped.localPath
     }
 
+    const rSyncIds = getWorkspaceSyncIds(rws)
     const rSyncId = String(rws?.syncId || '').trim()
     let prevRec = null
-    if (rSyncId && existingBySyncId.has(rSyncId)) {
-      const c = existingBySyncId.get(rSyncId)
-      if (!claimedIds.has(c.id)) prevRec = c
+    for (const sid of rSyncIds) {
+      if (existingBySyncId.has(sid)) {
+        const c = existingBySyncId.get(sid)
+        if (!claimedIds.has(c.id)) {
+          prevRec = c
+          break
+        }
+      }
     }
     if (!prevRec && rws.id && existingById.has(rws.id) && !claimedIds.has(rws.id)) {
       const c = existingById.get(rws.id)
       const cSync = findIdentityByLocalWorkspaceId(identityMap, c.id)?.syncId || ''
-      if (!(rSyncId && cSync && rSyncId !== cSync)) prevRec = c
+      if (
+        !(rSyncId && cSync && rSyncId !== cSync) ||
+        areSplitTwinWorkspaces(rws, {
+          syncId: cSync,
+          id: c.id,
+          title: c.title,
+          portablePath: c.path ? toPortablePath(c.path, env, cfg?.pathMappings) : '',
+          sessionIds: c.sessionIds,
+          createdAt: c.createdAt,
+        })
+      ) {
+        prevRec = c
+      }
     }
     if (!prevRec) {
       const pathCands = (existingByPath.get(normCmp(mapped.localPath)) || []).filter((c) => {
         if (claimedIds.has(c.id)) return false
         const cSync = findIdentityByLocalWorkspaceId(identityMap, c.id)?.syncId || ''
-        return !(rSyncId && cSync && rSyncId !== cSync)
+        if (rSyncId && cSync && rSyncId !== cSync) {
+          return areSplitTwinWorkspaces(rws, {
+            syncId: cSync,
+            id: c.id,
+            title: c.title,
+            portablePath: c.path ? toPortablePath(c.path, env, cfg?.pathMappings) : '',
+            sessionIds: c.sessionIds,
+            createdAt: c.createdAt,
+          })
+        }
+        return true
       })
       if (pathCands.length >= 1) prevRec = pathCands[0]
     }
@@ -1801,14 +2133,19 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
       updatedAt: new Date().toISOString(),
     })
 
+    const prevOfflineIdentity = findIdentityByLocalWorkspaceId(identityMap, id)
     const effectiveSyncId =
       rSyncId ||
-      findIdentityByLocalWorkspaceId(identityMap, id)?.syncId ||
+      prevOfflineIdentity?.syncId ||
       ensureLocalWorkspaceSyncId(identityMap, {
         id,
         path: mapped.localPath,
         defaultEnvironmentId: targetEnvId || '',
       })
+
+    if (prevOfflineIdentity?.syncId && prevOfflineIdentity.syncId !== effectiveSyncId) {
+      rebindWorkspaceSyncId(identityMap, prevOfflineIdentity.syncId, effectiveSyncId)
+    }
 
     bindWorkspaceIdentity(identityMap, {
       syncId: effectiveSyncId,
@@ -1819,6 +2156,33 @@ export async function applyWorkspacesModule(env, ctx, cfg, buffer, options = {})
       remoteEnvironmentId: String(rws.environment?.id || '').trim(),
       mainPath: mapped.localPath,
     })
+
+    for (const ar of Array.isArray(rws._absorbedRemotes) ? rws._absorbedRemotes : []) {
+      const absorbedEnvId = String(ar?.remoteEnvironmentId || '').trim()
+      const absorbedWsId = String(ar?.remoteWorkspaceId || '').trim()
+      if (absorbedEnvId && absorbedEnvId !== targetEnvId) {
+        bindWorkspaceIdentity(identityMap, {
+          syncId: effectiveSyncId,
+          localWorkspaceId: id,
+          localEnvironmentId: targetEnvId || '',
+          remoteDeviceId: '',
+          remoteWorkspaceId: '',
+          remoteEnvironmentId: absorbedEnvId,
+          mainPath: mapped.localPath,
+        })
+      }
+      if (absorbedWsId && absorbedWsId !== String(rws.id || '').trim()) {
+        bindWorkspaceIdentity(identityMap, {
+          syncId: effectiveSyncId,
+          localWorkspaceId: id,
+          localEnvironmentId: targetEnvId || '',
+          remoteDeviceId: '',
+          remoteWorkspaceId: absorbedWsId,
+          remoteEnvironmentId: absorbedEnvId,
+          mainPath: mapped.localPath,
+        })
+      }
+    }
   }
 
   // If circuit breaker tripped in offline mode, preserve local workspaces that weren't claimed

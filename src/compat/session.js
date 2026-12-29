@@ -436,6 +436,100 @@ function remapJsonlText(text, lookup, fallbackTargetEnvId) {
   }
 }
 
+const ZSTD_MAGIC = 0xFD2FB528
+
+function getZstdChecksumOptions() {
+  if (zlib.constants && typeof zlib.constants.ZSTD_c_checksumFlag === 'number') {
+    return { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } }
+  }
+  return undefined
+}
+
+/**
+ * Scan concatenated Zstandard frames using the same RFC 8878 frame boundary
+ * rules as DSH's JSONL persistence backend. Rejects corrupt frame headers or
+ * reserved block types; returns `tornStart` when EOF falls inside the final frame.
+ */
+export function scanZstdFrames(buffer, maxFrames = Number.POSITIVE_INFINITY) {
+  if (!Buffer.isBuffer(buffer)) {
+    throw new TypeError('scanZstdFrames expects a Buffer')
+  }
+  const frames = []
+  let offset = 0
+  while (offset < buffer.length) {
+    const start = offset
+    if (buffer.length - offset < 4) {
+      return { frames, tornStart: start }
+    }
+    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
+      throw new Error(`corrupt Zstandard session log: invalid frame magic at byte ${offset}`)
+    }
+    offset += 4
+    if (offset === buffer.length) {
+      return { frames, tornStart: start }
+    }
+    const descriptor = buffer.readUInt8(offset)
+    offset += 1
+    if ((descriptor & 24) !== 0) {
+      throw new Error(`corrupt Zstandard session log: reserved frame-header bit at byte ${offset - 1}`)
+    }
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 32) !== 0
+    const checksum = (descriptor & 4) !== 0
+    const dictionaryFlag = descriptor & 3
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
+    const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag
+    const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
+    if (buffer.length - offset < remainingHeaderBytes) {
+      return { frames, tornStart: start }
+    }
+    offset += remainingHeaderBytes
+    for (;;) {
+      if (buffer.length - offset < 3) {
+        return { frames, tornStart: start }
+      }
+      const blockHeader = buffer.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 3
+      const blockSize = blockHeader >>> 3
+      if (blockType === 3) {
+        throw new Error(`corrupt Zstandard session log: reserved block type at byte ${offset - 3}`)
+      }
+      const payloadBytes = blockType === 1 ? 1 : blockSize
+      if (buffer.length - offset < payloadBytes) {
+        return { frames, tornStart: start }
+      }
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+    if (checksum) {
+      if (buffer.length - offset < 4) {
+        return { frames, tornStart: start }
+      }
+      offset += 4
+    }
+    frames.push({ start, end: offset })
+    if (frames.length === maxFrames) {
+      return { frames }
+    }
+  }
+  return { frames }
+}
+
+/**
+ * Matches DSH's `assertZstdHeaderFrame`: frame 0 plaintext must contain
+ * exactly one newline-terminated header line.
+ */
+export function isValidZstdHeaderFrame(plaintext) {
+  return Buffer.isBuffer(plaintext) && plaintext.length > 0 && plaintext.indexOf(10) === plaintext.length - 1
+}
+
+export function compressZstdFrameSync(input) {
+  const opts = getZstdChecksumOptions()
+  return opts ? zlib.zstdCompressSync(input, opts) : zlib.zstdCompressSync(input)
+}
+
 export async function remapSessionEnvironmentInFile(
   filePath,
   envIdMap,
@@ -470,7 +564,7 @@ export async function remapSessionEnvironmentInFile(
     return { remapped: count > 0, count, warnings: [] }
   }
 
-  // Compressed .jsonl.zstd / .jsonl.zst
+  // Compressed .jsonl.zstd / .jsonl.zst (concatenated multi-frame container)
   const supportsZstd =
     typeof zlib.zstdDecompressSync === 'function' &&
     typeof zlib.zstdCompressSync === 'function'
@@ -487,9 +581,9 @@ export async function remapSessionEnvironmentInFile(
   }
 
   const rawBuf = await fs.readFile(filePath)
-  let decompressed
+  let scanned
   try {
-    decompressed = zlib.zstdDecompressSync(rawBuf)
+    scanned = scanZstdFrames(rawBuf)
   } catch {
     return {
       remapped: false,
@@ -501,11 +595,101 @@ export async function remapSessionEnvironmentInFile(
     }
   }
 
-  const { count, text } = remapJsonlText(decompressed.toString('utf8'), lookup, fallbackTargetEnvId)
-  if (count > 0) {
-    const recompressed = zlib.zstdCompressSync(Buffer.from(text, 'utf8'))
-    await atomicWriteFile(filePath, recompressed)
+  const { frames, tornStart } = scanned
+  if (frames.length === 0 || tornStart !== undefined) {
+    return {
+      remapped: false,
+      count: 0,
+      skippedCompressed: true,
+      warnings: [
+        '压缩会话日志 (.jsonl.zstd) 包含未完整闭合的帧，已保留原文件未修改。',
+      ],
+    }
   }
 
-  return { remapped: count > 0, count, warnings: [] }
+  let firstPlain
+  try {
+    firstPlain = zlib.zstdDecompressSync(rawBuf.subarray(frames[0].start, frames[0].end))
+  } catch {
+    return {
+      remapped: false,
+      count: 0,
+      skippedCompressed: true,
+      warnings: [
+        '压缩会话日志 (.jsonl.zstd) 解压失败，已保留原文件未修改。',
+      ],
+    }
+  }
+
+  // Real DSH v4 .jsonl.zstd files store the session header in an independent
+  // single-line frame 0 and append each event batch as its own checksummed frame.
+  // Never merge frame 0 with subsequent frames or alter a valid header frame.
+  const hasIndependentHeaderFrame = isValidZstdHeaderFrame(firstPlain)
+  const outputFrames = []
+  let totalCount = 0
+
+  for (let i = 0; i < frames.length; i++) {
+    const frameSlice = rawBuf.subarray(frames[i].start, frames[i].end)
+    if (i === 0 && hasIndependentHeaderFrame) {
+      outputFrames.push(frameSlice)
+      continue
+    }
+
+    let plainBuf
+    if (i === 0) {
+      plainBuf = firstPlain
+    } else {
+      try {
+        plainBuf = zlib.zstdDecompressSync(frameSlice)
+      } catch {
+        return {
+          remapped: false,
+          count: 0,
+          skippedCompressed: true,
+          warnings: [
+            '压缩会话日志 (.jsonl.zstd) 解压失败，已保留原文件未修改。',
+          ],
+        }
+      }
+    }
+
+    const { count, text } = remapJsonlText(plainBuf.toString('utf8'), lookup, fallbackTargetEnvId)
+    if (count > 0) {
+      totalCount += count
+      outputFrames.push(compressZstdFrameSync(Buffer.from(text, 'utf8')))
+    } else {
+      outputFrames.push(frameSlice)
+    }
+  }
+
+  if (totalCount > 0) {
+    const outputBuf = Buffer.concat(outputFrames)
+    // Self-check before atomic write: frame count & independent header frame must remain valid
+    try {
+      const verified = scanZstdFrames(outputBuf)
+      if (verified.tornStart !== undefined || verified.frames.length !== frames.length) {
+        throw new Error('frame count mismatch after remap')
+      }
+      if (hasIndependentHeaderFrame) {
+        const verifiedHeader = zlib.zstdDecompressSync(
+          outputBuf.subarray(verified.frames[0].start, verified.frames[0].end),
+        )
+        if (!isValidZstdHeaderFrame(verifiedHeader)) {
+          throw new Error('header frame invariant broken after remap')
+        }
+      }
+    } catch {
+      return {
+        remapped: false,
+        count: 0,
+        skippedCompressed: true,
+        warnings: [
+          '重写压缩会话日志 (.jsonl.zstd) 后结构校验失败，已保留原文件未修改。',
+        ],
+      }
+    }
+    await atomicWriteFile(filePath, outputBuf)
+  }
+
+  return { remapped: totalCount > 0, count: totalCount, warnings: [] }
 }

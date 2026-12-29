@@ -47,10 +47,10 @@ const KNOWN_RULES = [
   },
   {
     code: 'archive-missing-session',
-    test: (msg) => /live sessions and session persistence hold no such session/i.test(msg),
+    test: (msg) => /session persistence holds?\s+no such session/i.test(msg),
     severity: 'info',
     module: 'sessions',
-    hint: '该后台子会话在本地已不存在（多为 mnemon 任务/审阅残留），跳过归档属于正常现象，可安全忽略。',
+    hint: '该会话在本地已不存在（多为已删除会话或后台任务残留），跳过归档/绑定属于正常现象，可安全忽略。',
   },
   {
     code: 'circuit-breaker',

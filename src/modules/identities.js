@@ -255,6 +255,56 @@ export function bindWorkspaceIdentity(
   return rec
 }
 
+export function rebindWorkspaceSyncId(map, oldSyncId, canonicalSyncId) {
+  if (!map?.workspaces || typeof map.workspaces !== 'object') return null
+  const oldSid = String(oldSyncId || '').trim()
+  const nextSid = String(canonicalSyncId || '').trim()
+  if (!oldSid || !nextSid || oldSid === nextSid) {
+    return map.workspaces[nextSid] || null
+  }
+  const oldRec = map.workspaces[oldSid]
+  if (!oldRec || typeof oldRec !== 'object') {
+    return map.workspaces[nextSid] || null
+  }
+
+  const now = Date.now()
+  let target = map.workspaces[nextSid]
+  if (!target || typeof target !== 'object') {
+    target = {
+      ...oldRec,
+      syncId: nextSid,
+      remotes: { ...(oldRec.remotes || {}) },
+      updatedAt: now,
+    }
+    map.workspaces[nextSid] = target
+  } else {
+    target.syncId = nextSid
+    if (!target.localWorkspaceId && oldRec.localWorkspaceId) target.localWorkspaceId = oldRec.localWorkspaceId
+    if (!target.localEnvironmentId && oldRec.localEnvironmentId) target.localEnvironmentId = oldRec.localEnvironmentId
+    if (!target.localDeviceId && oldRec.localDeviceId) target.localDeviceId = oldRec.localDeviceId
+    if (!target.mainPath && oldRec.mainPath) target.mainPath = oldRec.mainPath
+    if (!target.remoteDeviceId && oldRec.remoteDeviceId) target.remoteDeviceId = oldRec.remoteDeviceId
+    if (!target.remoteWorkspaceId && oldRec.remoteWorkspaceId) target.remoteWorkspaceId = oldRec.remoteWorkspaceId
+    if (!target.remoteEnvironmentId && oldRec.remoteEnvironmentId) target.remoteEnvironmentId = oldRec.remoteEnvironmentId
+    if (!target.createdAt || (oldRec.createdAt && oldRec.createdAt < target.createdAt)) {
+      target.createdAt = oldRec.createdAt || target.createdAt || now
+    }
+    if (!target.remotes || typeof target.remotes !== 'object') target.remotes = {}
+    if (oldRec.remotes && typeof oldRec.remotes === 'object') {
+      for (const [k, v] of Object.entries(oldRec.remotes)) {
+        if (!v || typeof v !== 'object') continue
+        if (!target.remotes[k]) {
+          target.remotes[k] = { ...v }
+        }
+      }
+    }
+    target.updatedAt = now
+  }
+
+  delete map.workspaces[oldSid]
+  return target
+}
+
 export function ensureLocalWorkspaceSyncId(map, localWs, { deviceId = '', prevKnown = null } = {}) {
   if (!map || typeof map !== 'object') {
     return String(localWs?.syncId || '').trim() || generateSyncId()
