@@ -1,9 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
+
+import { createGitAdapter } from '../src/adapters/git.js'
 
 import {
   compressZstdFrameSync,
@@ -464,5 +468,99 @@ test('holds no such session regex filters missing deleted sessions while exposin
     assert.ok(diag.some((i) => i.code === 'archive-missing-session'))
   } finally {
     await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('git adapter cleans stale tmp_pack files and reports explicit GIT_TIMEOUT when fetch exceeds transferTimeoutMs', async () => {
+  const tmp = await mkTempDir('ssync-git-timeout-')
+  const bareDir = path.join(tmp, 'remote.git')
+  const mirrorDir = path.join(tmp, 'mirror')
+  const seedDir = path.join(tmp, 'seed')
+  let server = null
+  const openSockets = new Set()
+
+  try {
+    // 1) Normal local bare repo push + stale tmp_pack cleanup on fetch
+    await fs.mkdir(bareDir, { recursive: true })
+    execFileSync('git', ['init', '--bare', bareDir], { stdio: 'ignore' })
+
+    await fs.mkdir(seedDir, { recursive: true })
+    execFileSync('git', ['init', '-b', 'main'], { cwd: seedDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: seedDir, stdio: 'ignore' })
+    await fs.writeFile(path.join(seedDir, 'hello.txt'), 'world\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: seedDir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: seedDir, stdio: 'ignore' })
+    execFileSync('git', ['remote', 'add', 'origin', bareDir], { cwd: seedDir, stdio: 'ignore' })
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, stdio: 'ignore' })
+
+    const localAdapter = createGitAdapter(
+      { repoUrl: bareDir, branch: 'main', proxy: { mode: 'direct' } },
+      {},
+      { mirrorDir, deviceName: 'Skysyr' },
+    )
+    await localAdapter.prepareSession()
+
+    // Plant a leftover tmp_pack_* file to verify prepareSession cleans it before fetch
+    const packDir = path.join(mirrorDir, '.git', 'objects', 'pack')
+    await fs.mkdir(packDir, { recursive: true })
+    const stalePack = path.join(packDir, 'tmp_pack_stale123')
+    await fs.writeFile(stalePack, Buffer.from('stale-pack-bytes'))
+    await localAdapter.prepareSession()
+    await assert.rejects(() => fs.stat(stalePack), { code: 'ENOENT' })
+
+    // 2) Simulated stalled HTTP fetch must trigger explicit GIT_TIMEOUT and match diagnostics
+    const pktLine = (s) => `${(s.length + 4).toString(16).padStart(4, '0')}${s}`
+    let reqCount = 0
+    server = http.createServer((req, res) => {
+      reqCount++
+      if (reqCount === 1) {
+        // Respond cleanly to ls-remote so prepareSession enters git fetch
+        const body =
+          pktLine('# service=git-upload-pack\n') +
+          '0000' +
+          pktLine('1111111111111111111111111111111111111111 refs/heads/main\0multi_ack\n') +
+          '0000'
+        res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-advertisement' })
+        res.end(body)
+        return
+      }
+      // Stall on the subsequent fetch request until killed by transferTimeoutMs
+      res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-advertisement' })
+    })
+    server.on('connection', (sock) => {
+      openSockets.add(sock)
+      sock.on('close', () => openSockets.delete(sock))
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const slowMirror = path.join(tmp, 'slow-mirror')
+    const timeoutAdapter = createGitAdapter(
+      {
+        repoUrl: `http://127.0.0.1:${port}/repo.git`,
+        branch: 'main',
+        proxy: { mode: 'direct' },
+        transferTimeoutMs: 400,
+      },
+      {},
+      { mirrorDir: slowMirror, deviceName: 'Skysyr' },
+    )
+
+    await assert.rejects(
+      () => timeoutAdapter.prepareSession(),
+      (err) => {
+        assert.equal(err.code, 'GIT_TIMEOUT')
+        assert.equal(err.timedOut, true)
+        assert.match(err.message, /git fetch failed: timed out after/i)
+        const diag = diagnoseWarnings([], { error: err.message })
+        assert.ok(diag.some((d) => d.code === 'network-timeout'))
+        return true
+      },
+    )
+  } finally {
+    for (const sock of openSockets) sock.destroy()
+    if (server) await new Promise((resolve) => server.close(resolve))
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })

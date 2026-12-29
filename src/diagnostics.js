@@ -40,10 +40,10 @@ const KNOWN_RULES = [
   },
   {
     code: 'network-timeout',
-    test: (msg) => /ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|timeout|fetch failed/i.test(msg),
+    test: (msg) => /ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|timeout|timed out|fetch failed|low speed/i.test(msg),
     severity: 'error',
     module: 'network',
-    hint: '网络连接异常或超时。请检查代理设置（本地代理端口是否开启）以及网络连通性后重试。',
+    hint: '网络连接异常或传输超时。请检查代理设置（本地代理端口是否开启）及网络速度后重试；首次同步大量附件时耗时较长属正常现象。',
   },
   {
     code: 'archive-missing-session',

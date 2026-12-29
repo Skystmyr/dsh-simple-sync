@@ -16,6 +16,11 @@ import { resolveProxyUrl, sanitizeProxyUrl } from '../proxy.js'
 
 const DEFAULT_MAX_FILE_SIZE_MB = 50
 const DEFAULT_GIT_TIMEOUT_MS = 120000
+const DEFAULT_GIT_LOCAL_HEAVY_TIMEOUT_MS = 300000
+const DEFAULT_GIT_TRANSFER_TIMEOUT_MS = 1200000
+const DEFAULT_HTTP_POST_BUFFER_BYTES = 524288000
+const DEFAULT_HTTP_LOW_SPEED_LIMIT = 1024
+const DEFAULT_HTTP_LOW_SPEED_TIME = 90
 
 function redactSecrets(text, secretValues) {
   let out = String(text || '')
@@ -85,27 +90,66 @@ async function createAskPassScript() {
   return filePath
 }
 
-function execFileAsync(command, args, opts) {
+function killProcessTree(child) {
+  if (!child || !child.pid) return
+  if (process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+      return
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    // Ignore already exited
+  }
+}
+
+function execFileAsync(command, args, opts = {}) {
+  const { timeout = 0, ...restOpts } = opts
   return new Promise((resolve, reject) => {
-    execFile(
+    let timedOut = false
+    let timer = null
+    const child = execFile(
       command,
       args,
       {
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
-        ...opts,
+        ...restOpts,
+        timeout: 0,
       },
       (err, stdout, stderr) => {
-        if (err) {
-          err.stdout = stdout || ''
-          err.stderr = stderr || ''
-          reject(err)
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (err || timedOut) {
+          const finalErr = err || new Error(`Command timed out: ${command}`)
+          finalErr.stdout = stdout || ''
+          finalErr.stderr = stderr || ''
+          if (timedOut) {
+            finalErr.killed = true
+            finalErr.timedOut = true
+            if (!finalErr.signal) finalErr.signal = 'SIGTERM'
+          }
+          reject(finalErr)
           return
         }
         resolve({ stdout: stdout || '', stderr: stderr || '' })
       },
     )
+
+    if (Number(timeout) > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        killProcessTree(child)
+      }, Number(timeout))
+      if (typeof timer.unref === 'function') timer.unref()
+    }
   })
 }
 
@@ -163,6 +207,12 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
   const maxFileSizeMB =
     Number(config.maxFileSizeMB) > 0 ? Number(config.maxFileSizeMB) : DEFAULT_MAX_FILE_SIZE_MB
   const maxFileSizeBytes = Math.round(maxFileSizeMB * 1024 * 1024)
+  const transferTimeoutMs =
+    Number(config.transferTimeoutMs) > 0
+      ? Number(config.transferTimeoutMs)
+      : Number(options.transferTimeoutMs) > 0
+        ? Number(options.transferTimeoutMs)
+        : DEFAULT_GIT_TRANSFER_TIMEOUT_MS
 
   const mirrorDir = options.mirrorDir ? path.resolve(options.mirrorDir) : ''
   const deviceName = String(options.deviceName || os.hostname() || 'DSH-Device').trim()
@@ -205,6 +255,7 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
       useAuth = false,
       useProxy = false,
       refreshProxy = false,
+      isTransfer = false,
     } = runOpts
 
     const proxy = useProxy ? getProxyResolution(refreshProxy) : null
@@ -231,8 +282,17 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
       }
     }
 
+    if (isTransfer && isHttpRepoUrl(cleanRepoUrl)) {
+      prefixArgs.push(
+        '-c', `http.postBuffer=${DEFAULT_HTTP_POST_BUFFER_BYTES}`,
+        '-c', `http.lowSpeedLimit=${DEFAULT_HTTP_LOW_SPEED_LIMIT}`,
+        '-c', `http.lowSpeedTime=${DEFAULT_HTTP_LOW_SPEED_TIME}`,
+      )
+    }
+
     let askPassPath = null
     const needAskPass = useAuth && authType !== 'ssh' && Boolean(token) && isHttpRepoUrl(cleanRepoUrl)
+    const startedAt = Date.now()
     try {
       if (needAskPass) {
         askPassPath = await createAskPassScript()
@@ -253,13 +313,25 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
         stderr: redactSecrets(res.stderr, secretList),
       }
     } catch (err) {
-      const detail = redactSecrets(
-        (err.stderr || err.stdout || err.message || 'git command failed').trim(),
-        secretList,
+      const elapsedMs = Date.now() - startedAt
+      const timedOut = Boolean(
+        err &&
+          (err.timedOut ||
+            (err.killed && (err.signal === 'SIGTERM' || err.signal === 'SIGKILL' || elapsedMs >= timeoutMs * 0.9))),
       )
+      const stderrText = redactSecrets((err.stderr || '').trim(), secretList)
+      const detail = timedOut
+        ? `timed out after ${Math.round(elapsedMs / 1000)}s (limit ${Math.round(timeoutMs / 1000)}s)${stderrText ? `: ${stderrText}` : ''}`
+        : redactSecrets(
+            (err.stderr || err.stdout || err.message || 'git command failed').trim(),
+            secretList,
+          )
       const wrapped = new Error(`git ${args[0] || ''} failed: ${detail}`.trim())
-      wrapped.code = err.code
+      wrapped.code = timedOut ? 'GIT_TIMEOUT' : err.code
       wrapped.exitCode = err.code
+      wrapped.timedOut = timedOut
+      wrapped.elapsedMs = elapsedMs
+      wrapped.timeoutMs = timeoutMs
       wrapped.stderr = redactSecrets(err.stderr || '', secretList)
       wrapped.stdout = redactSecrets(err.stdout || '', secretList)
       throw wrapped
@@ -267,6 +339,21 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
       if (askPassPath) {
         await fs.unlink(askPassPath).catch(() => {})
       }
+    }
+  }
+
+  async function cleanStaleTmpPacks() {
+    if (!mirrorDir) return
+    const packDir = path.join(mirrorDir, '.git', 'objects', 'pack')
+    let entries
+    try {
+      entries = await fs.readdir(packDir)
+    } catch {
+      return
+    }
+    for (const name of entries) {
+      if (!name.startsWith('tmp_pack_')) continue
+      await fs.unlink(path.join(packDir, name)).catch(() => {})
     }
   }
 
@@ -400,9 +487,10 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
 
       const { branchExists } = await checkRemoteBranchExists(mirrorDir, false)
       if (branchExists) {
+        await cleanStaleTmpPacks()
         await runGit(
           ['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
-          { cwd: mirrorDir, useAuth: true, useProxy: true },
+          { cwd: mirrorDir, useAuth: true, useProxy: true, timeoutMs: transferTimeoutMs, isTransfer: true },
         )
         await runGit(['checkout', '-B', branch, `origin/${branch}`], { cwd: mirrorDir })
         await runGit(['reset', '--hard', `origin/${branch}`], { cwd: mirrorDir })
@@ -500,7 +588,7 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
 
     async flushCommit(summary) {
       requireMirrorDir()
-      await runGit(['add', '-A'], { cwd: mirrorDir })
+      await runGit(['add', '-A'], { cwd: mirrorDir, timeoutMs: DEFAULT_GIT_LOCAL_HEAVY_TIMEOUT_MS })
       const statusRes = await runGit(['status', '--porcelain'], { cwd: mirrorDir })
       const hasChanges = Boolean(statusRes.stdout.trim())
 
@@ -521,7 +609,7 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
         }
       } else {
         const msg = formatCommitMessage(summary)
-        await runGit(['commit', '-m', msg], { cwd: mirrorDir })
+        await runGit(['commit', '-m', msg], { cwd: mirrorDir, timeoutMs: DEFAULT_GIT_LOCAL_HEAVY_TIMEOUT_MS })
       }
 
       const headOut = await runGit(['rev-parse', '--short', 'HEAD'], { cwd: mirrorDir }).catch(() => ({ stdout: '' }))
@@ -532,6 +620,8 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
           cwd: mirrorDir,
           useAuth: true,
           useProxy: true,
+          timeoutMs: transferTimeoutMs,
+          isTransfer: true,
         })
         return {
           committed: true,
@@ -548,13 +638,15 @@ export function createGitAdapter(config = {}, credentials = {}, options = {}) {
         try {
           await runGit(
             ['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
-            { cwd: mirrorDir, useAuth: true, useProxy: true },
+            { cwd: mirrorDir, useAuth: true, useProxy: true, timeoutMs: transferTimeoutMs, isTransfer: true },
           )
           await runGit(['rebase', '-X', 'theirs', `origin/${branch}`], { cwd: mirrorDir })
           await runGit(['push', '-u', 'origin', branch], {
             cwd: mirrorDir,
             useAuth: true,
             useProxy: true,
+            timeoutMs: transferTimeoutMs,
+            isTransfer: true,
           })
           const newHead = await runGit(['rev-parse', '--short', 'HEAD'], { cwd: mirrorDir }).catch(() => ({ stdout: '' }))
           return {
